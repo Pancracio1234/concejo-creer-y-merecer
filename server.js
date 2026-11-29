@@ -525,7 +525,9 @@ app.post('/api/sesion/login', async (req, res) => {
                 SELECT i.id_integrante, i.nombre_completo, i.id_bancada, i.id_comision, i.es_directiva,
                        i.token_sesion_activa,
                        COALESCE(b.nombre, 'Independientes') AS bancada,
-                       COALESCE(c.nombre, 'Sin Comisión') AS comision
+                       COALESCE(b.nombre, 'Independientes') AS nombre_bancada,
+                       COALESCE(c.nombre, 'Sin Comisión') AS comision,
+                       COALESCE(c.nombre, 'Sin Comisión') AS nombre_comision
                 FROM integrantes i
                 LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
                 LEFT JOIN comisiones c ON i.id_comision = c.id_comision
@@ -567,7 +569,9 @@ app.post('/api/sesion/login', async (req, res) => {
                 id_comision: encontrado.id_comision,
                 es_directiva: encontrado.es_directiva,
                 bancada: encontrado.bancada,
-                comision: encontrado.comision
+                nombre_bancada: encontrado.nombre_bancada,
+                comision: encontrado.comision,
+                nombre_comision: encontrado.nombre_comision
             };
 
             await pool.query(
@@ -779,16 +783,23 @@ app.put('/api/configuracion-visual', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 3. INTEGRANTES / CURULES
+// 3. INTEGRANTES / CURULES (CON ALIAS COMPLETOS PARA EL HTML)
 // =====================================================================
 app.get('/api/integrantes', async (req, res) => {
     try {
         const result = await pool.query(`
             SELECT DISTINCT ON (LOWER(TRIM(i.nombre_completo)))
-                   i.id_integrante, i.nombre_completo, i.id_bancada, i.id_comision, i.es_directiva,
+                   i.id_integrante,
+                   i.nombre_completo,
+                   i.id_bancada,
+                   i.id_comision,
+                   i.es_directiva,
+                   COALESCE(i.activo, TRUE) AS activo,
                    (i.token_sesion_activa IS NOT NULL) AS sesion_activa,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
-                   COALESCE(c.nombre, 'Sin Comisión') AS comision
+                   COALESCE(b.nombre, 'Independientes') AS nombre_bancada,
+                   COALESCE(c.nombre, 'Sin Comisión') AS comision,
+                   COALESCE(c.nombre, 'Sin Comisión') AS nombre_comision
             FROM integrantes i
             LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
             LEFT JOIN comisiones c ON i.id_comision = c.id_comision
@@ -953,10 +964,18 @@ app.get('/api/asistencias/:id_sesion', async (req, res) => {
     try {
         const result = await pool.query(`
             SELECT DISTINCT ON (a.id_integrante)
-                   a.id_asistencia, a.id_sesion, a.id_integrante, a.estado,
-                   i.nombre_completo, i.es_directiva,
+                   a.id_asistencia,
+                   a.id_sesion,
+                   a.id_integrante,
+                   a.estado,
+                   i.nombre_completo,
+                   i.id_bancada,
+                   i.id_comision,
+                   i.es_directiva,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
-                   COALESCE(c.nombre, 'Sin Comisión') AS comision
+                   COALESCE(b.nombre, 'Independientes') AS nombre_bancada,
+                   COALESCE(c.nombre, 'Sin Comisión') AS comision,
+                   COALESCE(c.nombre, 'Sin Comisión') AS nombre_comision
             FROM asistencias a
             JOIN integrantes i ON a.id_integrante = i.id_integrante
             LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
@@ -1014,8 +1033,12 @@ app.get('/api/intervenciones/:id_sesion', async (req, res) => {
                    iv.tipo_intervencion, iv.motivo_detalle, iv.tiempo_asignado_seg,
                    iv.tiempo_usado_seg, iv.estado,
                    i.nombre_completo,
+                   i.id_bancada,
+                   i.id_comision,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
-                   COALESCE(c.nombre, 'Sin Comisión') AS comision
+                   COALESCE(b.nombre, 'Independientes') AS nombre_bancada,
+                   COALESCE(c.nombre, 'Sin Comisión') AS comision,
+                   COALESCE(c.nombre, 'Sin Comisión') AS nombre_comision
             FROM intervenciones iv
             JOIN integrantes i ON iv.id_integrante = i.id_integrante
             LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
@@ -1206,7 +1229,8 @@ app.get('/api/mociones/:id_sesion', async (req, res) => {
             SELECT m.id_mocion, m.id_sesion, m.id_integrante, m.tipo_mocion,
                    m.estado, m.fecha_solicitud, m.atendida_en,
                    i.nombre_completo,
-                   COALESCE(b.nombre, 'Independientes') AS bancada
+                   COALESCE(b.nombre, 'Independientes') AS bancada,
+                   COALESCE(b.nombre, 'Independientes') AS nombre_bancada
             FROM mociones m
             JOIN integrantes i ON m.id_integrante = i.id_integrante
             LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
@@ -1253,7 +1277,8 @@ app.post('/api/mociones', verificarConcejal, async (req, res) => {
         const mocionCompleta = {
             ...inserted.rows[0],
             nombre_completo: req.concejal.nombre_completo,
-            bancada: req.concejal.bancada
+            bancada: req.concejal.bancada,
+            nombre_bancada: req.concejal.bancada
         };
 
         res.status(201).json(mocionCompleta);
@@ -1301,6 +1326,7 @@ app.get('/api/proyectos', async (req, res) => {
                    COALESCE(i.nombre_completo, p.autor, 'Mesa Directiva') AS autor,
                    p.id_autor, p.id_comision_asignada,
                    COALESCE(c.nombre, 'Plenaria') AS comision,
+                   COALESCE(c.nombre, 'Plenaria') AS nombre_comision,
                    p.tipo_documento, p.estado, p.visible_publico,
                    p.archivo_nombre, p.archivo_contenido, p.fecha_radicacion
             FROM proyectos p
@@ -1778,8 +1804,12 @@ app.get('/api/votaciones/:id/votos', async (req, res) => {
             SELECT DISTINCT ON (vo.id_integrante)
                    vo.id_voto, vo.id_votacion, vo.id_integrante, vo.opcion, vo.fecha_voto,
                    i.nombre_completo,
+                   i.id_bancada,
+                   i.id_comision,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
-                   COALESCE(c.nombre, 'Sin Comisión') AS comision
+                   COALESCE(b.nombre, 'Independientes') AS nombre_bancada,
+                   COALESCE(c.nombre, 'Sin Comisión') AS comision,
+                   COALESCE(c.nombre, 'Sin Comisión') AS nombre_comision
             FROM votos vo
             JOIN integrantes i ON vo.id_integrante = i.id_integrante
             LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
