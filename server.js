@@ -3,6 +3,7 @@ const { Pool } = require('pg');
 const cors = require('cors');
 const crypto = require('crypto');
 const path = require('path');
+const { GoogleGenAI } = require('@google/genai');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -34,12 +35,19 @@ const pool = new Pool({
     connectionTimeoutMillis: 8000
 });
 
+// Cliente Gemini IA
+const ai = process.env.GEMINI_API_KEY
+    ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+    : null;
+
 // Claves institucionales
 const CLAVE_ADMIN = process.env.ADMIN_PASSWORD || 'Concejo2026)';
 const CLAVE_CONCEJAL = process.env.CONCEJAL_PASSWORD || 'CreerYMerecer2026';
 
-// Sesiones activas en memoria
+// Sesiones activas en memoria: token -> { rol, usuario }
 const sesionesActivas = new Map();
+// Índice rápido de sesión activa por concejal: id_integrante -> token
+const sesionPorConcejal = new Map();
 
 // Bloqueos instantáneos en memoria para evitar doble clic / condiciones de carrera
 const solicitudesEnProceso = new Set();
@@ -69,6 +77,14 @@ function normalizar(texto) {
         .replace(/[\u0300-\u036f]/g, '')
         .trim()
         .toLowerCase();
+}
+
+function limpiarSesionConcejalEnMemoria(idIntegrante) {
+    const tokenAnterior = sesionPorConcejal.get(idIntegrante);
+    if (tokenAnterior) {
+        sesionesActivas.delete(tokenAnterior);
+        sesionPorConcejal.delete(idIntegrante);
+    }
 }
 
 // =====================================================================
@@ -106,6 +122,8 @@ async function inicializarBaseDatos() {
                 id_comision INT REFERENCES comisiones(id_comision) ON DELETE SET NULL,
                 es_directiva BOOLEAN DEFAULT FALSE,
                 activo BOOLEAN DEFAULT TRUE,
+                token_sesion_activa TEXT,
+                ultimo_acceso TIMESTAMPTZ,
                 creado_en TIMESTAMP DEFAULT NOW()
             );
 
@@ -140,15 +158,25 @@ async function inicializarBaseDatos() {
                 creado_en TIMESTAMP DEFAULT NOW()
             );
 
+            CREATE TABLE IF NOT EXISTS mociones (
+                id_mocion SERIAL PRIMARY KEY,
+                id_sesion INT REFERENCES sesiones(id_sesion) ON DELETE CASCADE,
+                id_integrante INT REFERENCES integrantes(id_integrante) ON DELETE CASCADE,
+                tipo_mocion VARCHAR(100) NOT NULL,
+                estado VARCHAR(40) DEFAULT 'Activa',
+                fecha_solicitud TIMESTAMPTZ DEFAULT NOW(),
+                atendida_en TIMESTAMPTZ
+            );
+
             CREATE TABLE IF NOT EXISTS proyectos (
                 id_proyecto SERIAL PRIMARY KEY,
-                codigo_radicado VARCHAR(80) NOT NULL,
+                codigo_radicado VARCHAR(80),
                 titulo TEXT NOT NULL,
                 descripcion TEXT,
                 autor VARCHAR(180) DEFAULT 'Mesa Directiva',
                 id_autor INT REFERENCES integrantes(id_integrante) ON DELETE SET NULL,
                 id_comision_asignada INT REFERENCES comisiones(id_comision) ON DELETE SET NULL,
-                tipo_documento VARCHAR(80) DEFAULT 'Proyecto de Acuerdo',
+                tipo_documento VARCHAR(80) DEFAULT 'Proposición',
                 estado VARCHAR(50) DEFAULT 'Radicado',
                 visible_publico BOOLEAN DEFAULT TRUE,
                 archivo_nombre VARCHAR(255),
@@ -197,6 +225,9 @@ async function inicializarBaseDatos() {
         `);
 
         await client.query(`
+            ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS token_sesion_activa TEXT;
+            ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS ultimo_acceso TIMESTAMPTZ;
+
             UPDATE integrantes SET nombre_completo = TRIM(REGEXP_REPLACE(nombre_completo, '\\s+', ' ', 'g'));
 
             WITH canonicos AS (
@@ -249,10 +280,12 @@ async function inicializarBaseDatos() {
             ON intervenciones (id_sesion, id_integrante)
             WHERE estado IN ('Pendiente', 'En Espera', 'En Curso');
 
+            ALTER TABLE proyectos ALTER COLUMN codigo_radicado DROP NOT NULL;
+
             DELETE FROM proyectos a
             USING proyectos b
             WHERE a.id_proyecto > b.id_proyecto
-              AND LOWER(TRIM(a.codigo_radicado)) = LOWER(TRIM(b.codigo_radicado))
+              AND LOWER(TRIM(COALESCE(a.codigo_radicado, ''))) = LOWER(TRIM(COALESCE(b.codigo_radicado, '')))
               AND LOWER(TRIM(a.titulo)) = LOWER(TRIM(b.titulo));
 
             DELETE FROM votos a
@@ -263,12 +296,13 @@ async function inicializarBaseDatos() {
 
             CREATE INDEX IF NOT EXISTS idx_asistencias_sesion ON asistencias(id_sesion);
             CREATE INDEX IF NOT EXISTS idx_intervenciones_sesion ON intervenciones(id_sesion);
+            CREATE INDEX IF NOT EXISTS idx_mociones_sesion ON mociones(id_sesion);
             CREATE INDEX IF NOT EXISTS idx_votos_votacion ON votos(id_votacion);
 
             ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS visible_publico BOOLEAN DEFAULT TRUE;
             ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_nombre VARCHAR(255);
             ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_contenido TEXT;
-            ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(80) DEFAULT 'Proyecto de Acuerdo';
+            ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(80) DEFAULT 'Proposición';
             ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS autor VARCHAR(180) DEFAULT 'Mesa Directiva';
             ALTER TABLE proyectos ALTER COLUMN id_autor DROP NOT NULL;
 
@@ -335,7 +369,7 @@ function obtenerUsuarioOpcional(req) {
 }
 
 // =====================================================================
-// 1. AUTENTICACIÓN ÚNICA (ADMIN Y CONCEJAL)
+// 1. AUTENTICACIÓN ÚNICA (ADMIN Y CONCEJAL CON SESIÓN ÚNICA POR DISPOSITIVO)
 // =====================================================================
 app.post('/api/sesion/login', async (req, res) => {
     try {
@@ -368,6 +402,7 @@ app.post('/api/sesion/login', async (req, res) => {
 
             const result = await pool.query(`
                 SELECT i.id_integrante, i.nombre_completo, i.id_bancada, i.id_comision, i.es_directiva,
+                       i.token_sesion_activa,
                        COALESCE(b.nombre, 'Independientes') AS bancada,
                        COALESCE(c.nombre, 'Sin Comisión') AS comision
                 FROM integrantes i
@@ -393,9 +428,37 @@ app.post('/api/sesion/login', async (req, res) => {
                 });
             }
 
+            // Bloquear inicio de sesión simultáneo en otro dispositivo
+            const tokenEnMemoria = sesionPorConcejal.get(encontrado.id_integrante);
+            const tieneSesionEnMemoria = tokenEnMemoria && sesionesActivas.has(tokenEnMemoria);
+            const tieneSesionEnBD = Boolean(encontrado.token_sesion_activa);
+
+            if (tieneSesionEnMemoria || tieneSesionEnBD) {
+                return res.status(409).json({
+                    error: `El H.C. ${encontrado.nombre_completo} ya tiene una sesión activa en otro dispositivo. Cierre sesión allá o solicite a Administración liberar la curul.`
+                });
+            }
+
             const token = crypto.randomBytes(24).toString('hex');
-            sesionesActivas.set(token, { rol: 'concejal', usuario: encontrado });
-            return res.json({ rol: 'concejal', token, usuario: encontrado });
+            const usuario = {
+                id_integrante: encontrado.id_integrante,
+                nombre_completo: encontrado.nombre_completo,
+                id_bancada: encontrado.id_bancada,
+                id_comision: encontrado.id_comision,
+                es_directiva: encontrado.es_directiva,
+                bancada: encontrado.bancada,
+                comision: encontrado.comision
+            };
+
+            await pool.query(
+                'UPDATE integrantes SET token_sesion_activa = $1, ultimo_acceso = NOW() WHERE id_integrante = $2',
+                [token, encontrado.id_integrante]
+            );
+
+            sesionesActivas.set(token, { rol: 'concejal', usuario });
+            sesionPorConcejal.set(encontrado.id_integrante, token);
+
+            return res.json({ rol: 'concejal', token, usuario });
         }
 
         return res.status(400).json({ error: 'Rol de acceso no válido.' });
@@ -412,12 +475,45 @@ app.get('/api/sesion/verificar', (req, res) => {
     res.json({ rol: sesion.rol, usuario: sesion.usuario });
 });
 
-app.post('/api/sesion/salir', (req, res) => {
-    const adminToken = req.headers['x-admin-token'];
-    const concejalToken = req.headers['x-concejal-token'];
-    if (adminToken) sesionesActivas.delete(adminToken);
-    if (concejalToken) sesionesActivas.delete(concejalToken);
-    res.json({ ok: true });
+app.post('/api/sesion/salir', async (req, res) => {
+    try {
+        const adminToken = req.headers['x-admin-token'];
+        const concejalToken = req.headers['x-concejal-token'];
+
+        if (adminToken) {
+            sesionesActivas.delete(adminToken);
+        }
+
+        if (concejalToken) {
+            const sesion = sesionesActivas.get(concejalToken);
+            sesionesActivas.delete(concejalToken);
+            if (sesion && sesion.rol === 'concejal' && sesion.usuario?.id_integrante) {
+                const idInt = sesion.usuario.id_integrante;
+                if (sesionPorConcejal.get(idInt) === concejalToken) {
+                    sesionPorConcejal.delete(idInt);
+                }
+                await pool.query(
+                    'UPDATE integrantes SET token_sesion_activa = NULL WHERE id_integrante = $1 AND token_sesion_activa = $2',
+                    [idInt, concejalToken]
+                );
+            }
+        }
+
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/admin/liberar-sesion/:id_integrante', verificarAdmin, async (req, res) => {
+    try {
+        const idInt = parseInt(req.params.id_integrante, 10);
+        limpiarSesionConcejalEnMemoria(idInt);
+        await pool.query('UPDATE integrantes SET token_sesion_activa = NULL WHERE id_integrante = $1', [idInt]);
+        res.json({ ok: true, mensaje: 'Sesión liberada correctamente.' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
 // =====================================================================
@@ -494,7 +590,6 @@ app.put('/api/configuracion-visual', verificarAdmin, async (req, res) => {
         const actualRes = await pool.query('SELECT * FROM configuracion_visual WHERE id = 1');
         const actual = actualRes.rows[0] || {};
 
-        // Solo actualiza el logo si llega una imagen nueva válida (evita que los sliders lo borren)
         const tieneLogoNuevo = typeof logo_base64 === 'string' && logo_base64.trim().startsWith('data:image');
         const nuevoLogo = tieneLogoNuevo ? logo_base64.trim() : (actual.logo_base64 || null);
 
@@ -544,6 +639,7 @@ app.get('/api/integrantes', async (req, res) => {
         const result = await pool.query(`
             SELECT DISTINCT ON (LOWER(TRIM(i.nombre_completo)))
                    i.id_integrante, i.nombre_completo, i.id_bancada, i.id_comision, i.es_directiva,
+                   (i.token_sesion_activa IS NOT NULL) AS sesion_activa,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
                    COALESCE(c.nombre, 'Sin Comisión') AS comision
             FROM integrantes i
@@ -636,7 +732,9 @@ app.put('/api/integrantes/:id', verificarAdmin, async (req, res) => {
 
 app.delete('/api/integrantes/:id', verificarAdmin, async (req, res) => {
     try {
-        await pool.query('DELETE FROM integrantes WHERE id_integrante = $1', [req.params.id]);
+        const idInt = parseInt(req.params.id, 10);
+        limpiarSesionConcejalEnMemoria(idInt);
+        await pool.query('DELETE FROM integrantes WHERE id_integrante = $1', [idInt]);
         res.json({ ok: true });
         emitirEventoTiempoReal('integrantes');
     } catch (err) {
@@ -819,7 +917,7 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
 
         if (existente.rows.length > 0) {
             return res.status(400).json({
-                error: `Ya tienes una solicitud activa en esta sesión.`
+                error: 'Ya tienes una solicitud activa en esta sesión.'
             });
         }
 
@@ -849,7 +947,7 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
         ]);
 
         const activosRes = await pool.query(
-            "SELECT COUNT(*)::int AS pos FROM intervenciones WHERE id_sesion = $1 AND id_intervencion <= $2",
+            'SELECT COUNT(*)::int AS pos FROM intervenciones WHERE id_sesion = $1 AND id_intervencion <= $2',
             [id_sesion, inserted.rows[0].id_intervencion]
         );
 
@@ -946,7 +1044,104 @@ app.delete('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 6. PROYECTOS Y PROPOSICIONES
+// 5B. MOCIONES Y ALERTA GLOBAL DE INTERRUPCIÓN
+// =====================================================================
+const MOCIONES_PERMITIDAS = [
+    'Moción de Réplica',
+    'Moción de Orden',
+    'Moción de Suficiente Ilustración'
+];
+
+app.get('/api/mociones/:id_sesion', async (req, res) => {
+    try {
+        const result = await pool.query(`
+            SELECT m.id_mocion, m.id_sesion, m.id_integrante, m.tipo_mocion,
+                   m.estado, m.fecha_solicitud, m.atendida_en,
+                   i.nombre_completo,
+                   COALESCE(b.nombre, 'Independientes') AS bancada
+            FROM mociones m
+            JOIN integrantes i ON m.id_integrante = i.id_integrante
+            LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
+            WHERE m.id_sesion = $1
+            ORDER BY m.id_mocion DESC
+        `, [req.params.id_sesion]);
+        res.json(result.rows);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/mociones', verificarConcejal, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { id_sesion, tipo_mocion } = req.body;
+
+        if (!id_sesion) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'No hay ninguna sesión activa seleccionada.' });
+        }
+
+        const tipoLimpio = (tipo_mocion || '').trim();
+        if (!MOCIONES_PERMITIDAS.includes(tipoLimpio)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Tipo de moción no válido.' });
+        }
+
+        // Detener automáticamente cualquier intervención en curso en la sesión
+        await client.query(`
+            UPDATE intervenciones
+            SET estado = 'En Espera'
+            WHERE id_sesion = $1 AND estado = 'En Curso'
+        `, [id_sesion]);
+
+        const inserted = await client.query(`
+            INSERT INTO mociones (id_sesion, id_integrante, tipo_mocion, estado)
+            VALUES ($1, $2, $3, 'Activa')
+            RETURNING *
+        `, [id_sesion, req.concejal.id_integrante, tipoLimpio]);
+
+        await client.query('COMMIT');
+
+        const mocionCompleta = {
+            ...inserted.rows[0],
+            nombre_completo: req.concejal.nombre_completo,
+            bancada: req.concejal.bancada
+        };
+
+        res.status(201).json(mocionCompleta);
+        emitirEventoTiempoReal('intervenciones');
+        emitirEventoTiempoReal('mocion_urgente', { mocion: mocionCompleta });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+app.put('/api/mociones/:id/atender', verificarAdmin, async (req, res) => {
+    try {
+        const updated = await pool.query(`
+            UPDATE mociones
+            SET estado = 'Atendida', atendida_en = NOW()
+            WHERE id_mocion = $1
+            RETURNING *
+        `, [req.params.id]);
+
+        if (updated.rows.length === 0) {
+            return res.status(404).json({ error: 'Moción no encontrada.' });
+        }
+
+        res.json(updated.rows[0]);
+        emitirEventoTiempoReal('mocion_atendida', { id_mocion: updated.rows[0].id_mocion });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// =====================================================================
+// 6. PROYECTOS Y PROPOSICIONES (SIN RADICADO OBLIGATORIO)
 // =====================================================================
 app.get('/api/proyectos', async (req, res) => {
     try {
@@ -974,6 +1169,13 @@ app.get('/api/proyectos', async (req, res) => {
     }
 });
 
+async function generarCodigoInterno(tipoDoc) {
+    const countRes = await pool.query('SELECT COUNT(*)::int AS total FROM proyectos');
+    const consecutivo = String(countRes.rows[0].total + 1).padStart(3, '0');
+    const prefijo = normalizar(tipoDoc).includes('proposicion') ? 'PROP' : 'DOC';
+    return `${prefijo}-${consecutivo}-${new Date().getFullYear()}`;
+}
+
 app.post('/api/proyectos/concejal', verificarConcejal, async (req, res) => {
     try {
         const {
@@ -989,9 +1191,7 @@ app.post('/api/proyectos/concejal', verificarConcejal, async (req, res) => {
             return res.status(400).json({ error: 'El título de la proposición es obligatorio.' });
         }
 
-        const countRes = await pool.query("SELECT COUNT(*)::int AS total FROM proyectos WHERE tipo_documento = 'Proposición'");
-        const consecutivo = String(countRes.rows[0].total + 1).padStart(3, '0');
-        const codigo_radicado = `PROP-${consecutivo}-${new Date().getFullYear()}`;
+        const codigoInterno = await generarCodigoInterno('Proposición');
         const comId = id_comision_asignada ? parseInt(id_comision_asignada, 10) : null;
         const esPublico = visible_publico === true || visible_publico === 'true';
 
@@ -1004,7 +1204,7 @@ app.post('/api/proyectos/concejal', verificarConcejal, async (req, res) => {
             VALUES ($1, $2, $3, $4, $5, $6, 'Proposición', 'Radicado', $7, $8, $9)
             RETURNING *
         `, [
-            codigo_radicado,
+            codigoInterno,
             titulo.trim(),
             (descripcion || '').trim(),
             req.concejal.nombre_completo,
@@ -1015,7 +1215,7 @@ app.post('/api/proyectos/concejal', verificarConcejal, async (req, res) => {
             archivo_contenido || null
         ]);
 
-        res.status(201).json({ codigo_radicado, proyecto: inserted.rows[0] });
+        res.status(201).json({ proyecto: inserted.rows[0] });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1031,17 +1231,27 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             id_autor,
             id_comision_asignada,
             tipo_documento,
+            autor,
             visible_publico,
             archivo_nombre,
             archivo_contenido
         } = req.body;
 
-        let nombreAutor = 'Mesa Directiva';
+        if (!titulo || !titulo.trim()) {
+            return res.status(400).json({ error: 'El título del documento o proposición es obligatorio.' });
+        }
+
+        let nombreAutor = (autor && autor.trim()) ? autor.trim() : 'Mesa Directiva';
         const autorId = id_autor ? parseInt(id_autor, 10) : null;
         if (autorId) {
             const auRes = await pool.query('SELECT nombre_completo FROM integrantes WHERE id_integrante = $1', [autorId]);
             if (auRes.rows.length > 0) nombreAutor = auRes.rows[0].nombre_completo;
         }
+
+        const tipoDoc = tipo_documento || 'Proposición';
+        const codigoFinal = (codigo_radicado && codigo_radicado.trim())
+            ? codigo_radicado.trim()
+            : await generarCodigoInterno(tipoDoc);
 
         const comId = id_comision_asignada ? parseInt(id_comision_asignada, 10) : null;
         const esPublico = visible_publico !== false && visible_publico !== 'false';
@@ -1055,13 +1265,13 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Radicado', $8, $9, $10)
             RETURNING *
         `, [
-            codigo_radicado.trim(),
+            codigoFinal,
             titulo.trim(),
             (descripcion || '').trim(),
             nombreAutor,
             autorId,
             comId,
-            tipo_documento || 'Proyecto de Acuerdo',
+            tipoDoc,
             esPublico,
             archivo_nombre || null,
             archivo_contenido || null
@@ -1106,6 +1316,161 @@ app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
+// 6B. ASISTENTE DE INTELIGENCIA ARTIFICIAL (AYUDA Y PROPOSICIONES POR FOTO)
+// =====================================================================
+app.post('/api/ia/ayuda', async (req, res) => {
+    try {
+        if (!ai) {
+            return res.status(503).json({ error: 'La función de IA no está configurada (falta GEMINI_API_KEY).' });
+        }
+
+        const { pregunta, rol } = req.body;
+        if (!pregunta || !pregunta.trim()) {
+            return res.status(400).json({ error: 'Escribe una pregunta para el asistente.' });
+        }
+
+        const rolNormalizado = rol === 'admin' ? 'Administrador / Secretaría' : 'Honorable Concejal';
+
+        const systemInstruction = `
+Eres el asistente de ayuda de la plataforma del Concejo Municipal (Modelo Congreso - Fundación Creer y Merecer).
+Tu objetivo es explicar de forma clara, breve y práctica cómo usar la aplicación según el procedimiento de la sesión:
+1. Quórum (Listado): Control de asistencia y curules (visible para Administración).
+2. Documentos: Consulta de documentos y proposiciones en orden de registro.
+3. Uso de la palabra: Solicitud de turno por orden de llegada y control de tiempo.
+4. Mociones: Moción de Réplica, Moción de Orden y Moción de Suficiente Ilustración. Requieren confirmación previa y detienen inmediatamente cualquier intervención en curso alertando a todo el recinto.
+5. Votación: Emisión de voto nominal (Sí, No, Abstención) cuando se abre votación.
+6. Comisiones: Gestión y seguimiento por comisión.
+
+Reglas de permisos:
+- Concejales: Piden la palabra, lanzan mociones, votan y consultan documentos.
+- Administradores: Gestionan quórum, documentos, proposiciones (incluyendo subir proposiciones desde fotos con IA), turnos, mociones y votaciones.
+
+Usuario actual: ${rolNormalizado}. Responde en español, sin inventar funciones que no existan.
+`;
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: pregunta.trim(),
+            config: {
+                systemInstruction,
+                temperature: 0.3
+            }
+        });
+
+        res.json({ respuesta: response.text || 'No pude generar una respuesta en este momento.' });
+    } catch (err) {
+        console.error('Error en /api/ia/ayuda:', err);
+        res.status(500).json({ error: 'Error al consultar al asistente de IA.' });
+    }
+});
+
+app.post('/api/ia/proposicion-desde-foto', verificarAdmin, async (req, res) => {
+    try {
+        if (!ai) {
+            return res.status(503).json({ error: 'La función de IA no está configurada (falta GEMINI_API_KEY).' });
+        }
+
+        const { imagen_base64, mime_type, autor, id_comision_asignada, visible_publico } = req.body;
+        if (!imagen_base64 || typeof imagen_base64 !== 'string') {
+            return res.status(400).json({ error: 'Debe enviar una foto o imagen de la proposición.' });
+        }
+
+        const base64Limpio = imagen_base64.includes(',')
+            ? imagen_base64.split(',')[1]
+            : imagen_base64;
+
+        const mimeFinal = mime_type ||
+            (imagen_base64.startsWith('data:')
+                ? imagen_base64.substring(5, imagen_base64.indexOf(';'))
+                : 'image/jpeg');
+
+        const promptExtraccion = `
+Analiza esta imagen de una proposición parlamentaria.
+Extrae y redacta el contenido de forma clara, formal y fiel al texto original, corrigiendo errores menores de ortografía o escritura a mano sin alterar el sentido político o jurídico.
+Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni texto extra) con estas claves:
+{
+  "titulo": "Título conciso y formal de la proposición",
+  "descripcion": "Texto completo y estructurado de la proposición listo para presentar en sesión",
+  "autor_detectado": "Nombre del concejal o autor si aparece en la foto, o null si no aparece"
+}
+`;
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: [
+                {
+                    inlineData: {
+                        mimeType: mimeFinal,
+                        data: base64Limpio
+                    }
+                },
+                promptExtraccion
+            ],
+            config: {
+                temperature: 0.2
+            }
+        });
+
+        const textoCrudo = (response.text || '')
+            .replace(/^```json\s*/i, '')
+            .replace(/^```\s*/i, '')
+            .replace(/\s*```$/i, '')
+            .trim();
+
+        let datosIA;
+        try {
+            datosIA = JSON.parse(textoCrudo);
+        } catch (e) {
+            datosIA = {
+                titulo: 'Proposición radicada por fotografía',
+                descripcion: textoCrudo,
+                autor_detectado: null
+            };
+        }
+
+        const tituloFinal = (datosIA.titulo || 'Proposición sin título').trim();
+        const descripcionFinal = (datosIA.descripcion || '').trim();
+        const autorFinal = (autor && autor.trim())
+            ? autor.trim()
+            : (datosIA.autor_detectado && String(datosIA.autor_detectado).trim())
+                ? String(datosIA.autor_detectado).trim()
+                : 'Mesa Directiva';
+
+        const codigoInterno = await generarCodigoInterno('Proposición');
+        const comId = id_comision_asignada ? parseInt(id_comision_asignada, 10) : null;
+        const esPublico = visible_publico !== false && visible_publico !== 'false';
+
+        const inserted = await pool.query(`
+            INSERT INTO proyectos (
+                codigo_radicado, titulo, descripcion, autor, id_autor,
+                id_comision_asignada, tipo_documento, estado, visible_publico,
+                archivo_nombre, archivo_contenido
+            )
+            VALUES ($1, $2, $3, $4, NULL, $5, 'Proposición', 'Radicado', $6, $7, $8)
+            RETURNING *
+        `, [
+            codigoInterno,
+            tituloFinal,
+            descripcionFinal,
+            autorFinal,
+            comId,
+            esPublico,
+            `proposicion-ia.${mimeFinal.includes('png') ? 'png' : 'jpg'}`,
+            imagen_base64.startsWith('data:') ? imagen_base64 : `data:${mimeFinal};base64,${base64Limpio}`
+        ]);
+
+        res.status(201).json({
+            proyecto: inserted.rows[0],
+            extraccion: datosIA
+        });
+        emitirEventoTiempoReal('proyectos');
+    } catch (err) {
+        console.error('Error en /api/ia/proposicion-desde-foto:', err);
+        res.status(500).json({ error: 'No se pudo procesar la proposición desde la imagen.' });
+    }
+});
+
+// =====================================================================
 // 7. SISTEMA DE VOTACIÓN NOMINAL, CRONÓMETRO DE URNA Y VEREDICTO
 // =====================================================================
 async function evaluarYCerrarSiExpiro(votacion) {
@@ -1113,7 +1478,6 @@ async function evaluarYCerrarSiExpiro(votacion) {
         return { ...votacion, segundos_restantes: 0 };
     }
 
-    // Cálculo sincronizado usando el reloj del servidor Node
     const apertura = new Date(votacion.fecha_apertura).getTime();
     const duracion = parseInt(votacion.duracion_seg, 10) || 120;
     const transcurridos = Math.floor((Date.now() - apertura) / 1000);
