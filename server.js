@@ -206,7 +206,7 @@ async function asegurarCurulesYAsistencias(clientOrPool = pool) {
 }
 
 // =====================================================================
-// INICIALIZACIÓN, LIMPIEZA DE DUPLICADOS E ÍNDICES RÁPIDOS
+// INICIALIZACIÓN, MIGRACIONES BLINDADAS E ÍNDICES RÁPIDOS
 // =====================================================================
 async function inicializarBaseDatos() {
     const client = await pool.connect();
@@ -342,16 +342,14 @@ async function inicializarBaseDatos() {
             ON CONFLICT (id) DO NOTHING;
         `);
 
-        await client.query(`
-            ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS token_sesion_activa TEXT;
-            ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS ultimo_acceso TIMESTAMPTZ;
-            ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE;
-
-            UPDATE integrantes SET token_sesion_activa = NULL;
-            UPDATE integrantes SET activo = TRUE WHERE activo IS NULL;
-            UPDATE integrantes SET nombre_completo = TRIM(REGEXP_REPLACE(nombre_completo, '\\s+', ' ', 'g'));
-
-            WITH canonicos AS (
+        const migraciones = [
+            `ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS token_sesion_activa TEXT`,
+            `ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS ultimo_acceso TIMESTAMPTZ`,
+            `ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE`,
+            `UPDATE integrantes SET token_sesion_activa = NULL`,
+            `UPDATE integrantes SET activo = TRUE WHERE activo IS NULL`,
+            `UPDATE integrantes SET nombre_completo = TRIM(REGEXP_REPLACE(nombre_completo, '\\s+', ' ', 'g'))`,
+            `WITH canonicos AS (
                 SELECT MIN(id_integrante) AS id_principal,
                        LOWER(TRIM(nombre_completo)) AS clave_nombre
                 FROM integrantes
@@ -366,80 +364,74 @@ async function inicializarBaseDatos() {
             UPDATE proyectos p
             SET id_autor = d.id_principal
             FROM duplicados d
-            WHERE p.id_autor = d.id_dup;
+            WHERE p.id_autor = d.id_dup`,
+            `DELETE FROM integrantes a
+             USING integrantes b
+             WHERE a.id_integrante > b.id_integrante
+               AND LOWER(TRIM(a.nombre_completo)) = LOWER(TRIM(b.nombre_completo))`,
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_unico_nombre_integrante ON integrantes (LOWER(TRIM(nombre_completo)))`,
+            `DELETE FROM asistencias a
+             USING asistencias b
+             WHERE a.id_asistencia > b.id_asistencia
+               AND a.id_sesion = b.id_sesion
+               AND a.id_integrante = b.id_integrante`,
+            `ALTER TABLE intervenciones ADD COLUMN IF NOT EXISTS motivo_detalle TEXT`,
+            `ALTER TABLE intervenciones ALTER COLUMN tipo_intervencion TYPE VARCHAR(120)`,
+            `ALTER TABLE intervenciones DROP CONSTRAINT IF EXISTS intervenciones_estado_check`,
+            `ALTER TABLE intervenciones DROP CONSTRAINT IF EXISTS intervenciones_tipo_intervencion_check`,
+            `ALTER TABLE intervenciones ADD CONSTRAINT intervenciones_estado_check
+                CHECK (estado IN ('Pendiente', 'En Espera', 'En Curso', 'Finalizada', 'Cancelada'))`,
+            `DELETE FROM intervenciones a
+             USING intervenciones b
+             WHERE a.id_intervencion > b.id_intervencion
+               AND a.id_sesion = b.id_sesion
+               AND a.id_integrante = b.id_integrante
+               AND LOWER(COALESCE(a.estado, '')) NOT IN ('finalizada', 'cancelada')
+               AND LOWER(COALESCE(b.estado, '')) NOT IN ('finalizada', 'cancelada')`,
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_unico_turno_pendiente
+             ON intervenciones (id_sesion, id_integrante)
+             WHERE estado IN ('Pendiente', 'En Espera', 'En Curso')`,
+            `ALTER TABLE proyectos ALTER COLUMN codigo_radicado DROP NOT NULL`,
+            `ALTER TABLE proyectos ALTER COLUMN id_autor DROP NOT NULL`,
+            `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS visible_publico BOOLEAN DEFAULT TRUE`,
+            `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_nombre VARCHAR(255)`,
+            `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_contenido TEXT`,
+            `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(80) DEFAULT 'Proposición'`,
+            `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS autor VARCHAR(180) DEFAULT 'Mesa Directiva'`,
+            `DELETE FROM proyectos a
+             USING proyectos b
+             WHERE a.id_proyecto > b.id_proyecto
+               AND LOWER(TRIM(COALESCE(a.codigo_radicado, ''))) = LOWER(TRIM(COALESCE(b.codigo_radicado, '')))
+               AND LOWER(TRIM(a.titulo)) = LOWER(TRIM(b.titulo))`,
+            `DELETE FROM votos a
+             USING votos b
+             WHERE a.id_voto > b.id_voto
+               AND a.id_votacion = b.id_votacion
+               AND a.id_integrante = b.id_integrante`,
+            `ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS ronda_numero INT DEFAULT 1`,
+            `ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS resultado_final VARCHAR(80)`,
+            `ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS mensaje_veredicto TEXT`,
+            `ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS duracion_seg INT DEFAULT 120`,
+            `ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS fecha_apertura TIMESTAMPTZ DEFAULT NOW()`,
+            `ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS logo_base64 TEXT`,
+            `ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_visible BOOLEAN DEFAULT TRUE`,
+            `ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_estilo VARCHAR(40) DEFAULT 'oro'`,
+            `ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_opacidad INT DEFAULT 13`,
+            `ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_tamano INT DEFAULT 560`,
+            `ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMP DEFAULT NOW()`,
+            `CREATE INDEX IF NOT EXISTS idx_asistencias_sesion ON asistencias(id_sesion)`,
+            `CREATE INDEX IF NOT EXISTS idx_intervenciones_sesion ON intervenciones(id_sesion)`,
+            `CREATE INDEX IF NOT EXISTS idx_mociones_sesion ON mociones(id_sesion)`,
+            `CREATE INDEX IF NOT EXISTS idx_votos_votacion ON votos(id_votacion)`
+        ];
 
-            DELETE FROM integrantes a
-            USING integrantes b
-            WHERE a.id_integrante > b.id_integrante
-              AND LOWER(TRIM(a.nombre_completo)) = LOWER(TRIM(b.nombre_completo));
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_unico_nombre_integrante
-            ON integrantes (LOWER(TRIM(nombre_completo)));
-
-            DELETE FROM asistencias a
-            USING asistencias b
-            WHERE a.id_asistencia > b.id_asistencia
-              AND a.id_sesion = b.id_sesion
-              AND a.id_integrante = b.id_integrante;
-
-            ALTER TABLE intervenciones ADD COLUMN IF NOT EXISTS motivo_detalle TEXT;
-            ALTER TABLE intervenciones ALTER COLUMN tipo_intervencion TYPE VARCHAR(120);
-            ALTER TABLE intervenciones DROP CONSTRAINT IF EXISTS intervenciones_estado_check;
-            ALTER TABLE intervenciones ADD CONSTRAINT intervenciones_estado_check
-                CHECK (estado IN ('Pendiente', 'En Espera', 'En Curso', 'Finalizada', 'Cancelada'));
-            ALTER TABLE intervenciones DROP CONSTRAINT IF EXISTS intervenciones_tipo_intervencion_check;
-
-            DELETE FROM intervenciones a
-            USING intervenciones b
-            WHERE a.id_intervencion > b.id_intervencion
-              AND a.id_sesion = b.id_sesion
-              AND a.id_integrante = b.id_integrante
-              AND LOWER(COALESCE(a.estado, '')) NOT IN ('finalizada', 'cancelada')
-              AND LOWER(COALESCE(b.estado, '')) NOT IN ('finalizada', 'cancelada');
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_unico_turno_pendiente
-            ON intervenciones (id_sesion, id_integrante)
-            WHERE estado IN ('Pendiente', 'En Espera', 'En Curso');
-
-            ALTER TABLE proyectos ALTER COLUMN codigo_radicado DROP NOT NULL;
-
-            DELETE FROM proyectos a
-            USING proyectos b
-            WHERE a.id_proyecto > b.id_proyecto
-              AND LOWER(TRIM(COALESCE(a.codigo_radicado, ''))) = LOWER(TRIM(COALESCE(b.codigo_radicado, '')))
-              AND LOWER(TRIM(a.titulo)) = LOWER(TRIM(b.titulo));
-
-            DELETE FROM votos a
-            USING votos b
-            WHERE a.id_voto > b.id_voto
-              AND a.id_votacion = b.id_votacion
-              AND a.id_integrante = b.id_integrante;
-
-            CREATE INDEX IF NOT EXISTS idx_asistencias_sesion ON asistencias(id_sesion);
-            CREATE INDEX IF NOT EXISTS idx_intervenciones_sesion ON intervenciones(id_sesion);
-            CREATE INDEX IF NOT EXISTS idx_mociones_sesion ON mociones(id_sesion);
-            CREATE INDEX IF NOT EXISTS idx_votos_votacion ON votos(id_votacion);
-
-            ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS visible_publico BOOLEAN DEFAULT TRUE;
-            ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_nombre VARCHAR(255);
-            ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_contenido TEXT;
-            ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(80) DEFAULT 'Proposición';
-            ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS autor VARCHAR(180) DEFAULT 'Mesa Directiva';
-            ALTER TABLE proyectos ALTER COLUMN id_autor DROP NOT NULL;
-
-            ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS ronda_numero INT DEFAULT 1;
-            ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS resultado_final VARCHAR(80);
-            ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS mensaje_veredicto TEXT;
-            ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS duracion_seg INT DEFAULT 120;
-            ALTER TABLE votaciones ADD COLUMN IF NOT EXISTS fecha_apertura TIMESTAMPTZ DEFAULT NOW();
-
-            ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS logo_base64 TEXT;
-            ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_visible BOOLEAN DEFAULT TRUE;
-            ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_estilo VARCHAR(40) DEFAULT 'oro';
-            ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_opacidad INT DEFAULT 13;
-            ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS marca_agua_tamano INT DEFAULT 560;
-            ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMP DEFAULT NOW();
-        `);
+        for (const sql of migraciones) {
+            try {
+                await client.query(sql);
+            } catch (e) {
+                console.warn('⚠️ Migración omitida:', e.message);
+            }
+        }
 
         await asegurarCurulesYAsistencias(client);
 
@@ -448,7 +440,7 @@ async function inicializarBaseDatos() {
             cacheConfigVisual = cfgRes.rows[0];
         }
 
-        console.log('✅ Base de datos limpia, curules verificadas y configuración visual lista.');
+        console.log('✅ Base de datos limpia, curules verificadas y tabla mociones lista.');
     } catch (err) {
         console.error('❌ Error al inicializar PostgreSQL:', err);
     } finally {
