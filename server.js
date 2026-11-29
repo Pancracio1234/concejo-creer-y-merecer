@@ -64,7 +64,6 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.3 
         return response.text || '';
     }
 
-    // Respaldo HTTP nativo (Node 18+/24) si @google/genai no está en package.json
     const parts = Array.isArray(contents)
         ? contents.map((item) => {
             if (typeof item === 'string') return { text: item };
@@ -176,6 +175,35 @@ const CURULES_INICIALES = [
     ['Paula Andrea Quintero', 1, 2, false],
     ['Cristian Camilo Navarro', 3, 2, false]
 ];
+
+async function asegurarCurulesYAsistencias(clientOrPool = pool) {
+    const activosRes = await clientOrPool.query('SELECT COUNT(*)::int AS total FROM integrantes WHERE COALESCE(activo, TRUE) = TRUE');
+    if (activosRes.rows[0].total === 0) {
+        const totalTodos = await clientOrPool.query('SELECT COUNT(*)::int AS total FROM integrantes');
+        if (totalTodos.rows[0].total > 0) {
+            await clientOrPool.query('UPDATE integrantes SET activo = TRUE');
+        } else {
+            for (const [nombre, ban, com, dir] of CURULES_INICIALES) {
+                await clientOrPool.query(
+                    `INSERT INTO integrantes (nombre_completo, id_bancada, id_comision, es_directiva, activo)
+                     VALUES ($1, $2, $3, $4, TRUE)
+                     ON CONFLICT DO NOTHING`,
+                    [nombre, ban, com, dir]
+                );
+            }
+        }
+    }
+
+    await clientOrPool.query(`
+        INSERT INTO asistencias (id_sesion, id_integrante, estado)
+        SELECT s.id_sesion, i.id_integrante, 'Ausente'
+        FROM sesiones s
+        CROSS JOIN integrantes i
+        WHERE COALESCE(i.activo, TRUE) = TRUE
+          AND (s.id_comision IS NULL OR s.id_comision = i.id_comision)
+        ON CONFLICT (id_sesion, id_integrante) DO NOTHING
+    `);
+}
 
 // =====================================================================
 // INICIALIZACIÓN, LIMPIEZA DE DUPLICADOS E ÍNDICES RÁPIDOS
@@ -319,6 +347,8 @@ async function inicializarBaseDatos() {
             ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS ultimo_acceso TIMESTAMPTZ;
             ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE;
 
+            -- Limpiar tokens huérfanos tras reinicio del servidor para no bloquear curules
+            UPDATE integrantes SET token_sesion_activa = NULL;
             UPDATE integrantes SET activo = TRUE WHERE activo IS NULL;
             UPDATE integrantes SET nombre_completo = TRIM(REGEXP_REPLACE(nombre_completo, '\\s+', ' ', 'g'));
 
@@ -412,34 +442,7 @@ async function inicializarBaseDatos() {
             ALTER TABLE configuracion_visual ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMP DEFAULT NOW();
         `);
 
-        // Si no hay concejales activos, habilitar los existentes o precargar las 21 curules
-        const activosRes = await client.query('SELECT COUNT(*)::int AS total FROM integrantes WHERE activo = TRUE');
-        if (activosRes.rows[0].total === 0) {
-            const totalTodos = await client.query('SELECT COUNT(*)::int AS total FROM integrantes');
-            if (totalTodos.rows[0].total > 0) {
-                await client.query('UPDATE integrantes SET activo = TRUE');
-            } else {
-                for (const [nombre, ban, com, dir] of CURULES_INICIALES) {
-                    await client.query(
-                        `INSERT INTO integrantes (nombre_completo, id_bancada, id_comision, es_directiva, activo)
-                         VALUES ($1, $2, $3, $4, TRUE)
-                         ON CONFLICT DO NOTHING`,
-                        [nombre, ban, com, dir]
-                    );
-                }
-            }
-        }
-
-        // Asegurar que las sesiones existentes tengan en asistencias a todos los integrantes activos
-        await client.query(`
-            INSERT INTO asistencias (id_sesion, id_integrante, estado)
-            SELECT s.id_sesion, i.id_integrante, 'Ausente'
-            FROM sesiones s
-            CROSS JOIN integrantes i
-            WHERE i.activo = TRUE
-              AND (s.id_comision IS NULL OR s.id_comision = i.id_comision)
-            ON CONFLICT (id_sesion, id_integrante) DO NOTHING
-        `);
+        await asegurarCurulesYAsistencias(client);
 
         const cfgRes = await client.query('SELECT * FROM configuracion_visual WHERE id = 1');
         if (cfgRes.rows.length > 0) {
@@ -521,6 +524,8 @@ app.post('/api/sesion/login', async (req, res) => {
                 return res.status(401).json({ error: 'Contraseña de Honorable Concejal incorrecta.' });
             }
 
+            await asegurarCurulesYAsistencias(pool);
+
             const result = await pool.query(`
                 SELECT i.id_integrante, i.nombre_completo, i.id_bancada, i.id_comision, i.es_directiva,
                        i.token_sesion_activa,
@@ -553,9 +558,8 @@ app.post('/api/sesion/login', async (req, res) => {
 
             const tokenEnMemoria = sesionPorConcejal.get(encontrado.id_integrante);
             const tieneSesionEnMemoria = tokenEnMemoria && sesionesActivas.has(tokenEnMemoria);
-            const tieneSesionEnBD = Boolean(encontrado.token_sesion_activa);
 
-            if (tieneSesionEnMemoria || tieneSesionEnBD) {
+            if (tieneSesionEnMemoria) {
                 return res.status(409).json({
                     error: `El H.C. ${encontrado.nombre_completo} ya tiene una sesión activa en otro dispositivo. Cierre sesión allá o solicite a Administración liberar la curul.`
                 });
@@ -591,12 +595,41 @@ app.post('/api/sesion/login', async (req, res) => {
     }
 });
 
-app.get('/api/sesion/verificar', (req, res) => {
-    const sesion = obtenerUsuarioOpcional(req);
-    if (!sesion) {
+app.get('/api/sesion/verificar', async (req, res) => {
+    try {
+        const sesion = obtenerUsuarioOpcional(req);
+        if (sesion) {
+            return res.json({ rol: sesion.rol, usuario: sesion.usuario });
+        }
+
+        // Recuperar sesión de concejal si el contenedor se reinició pero el token sigue válido en BD
+        const concejalToken = req.headers['x-concejal-token'];
+        if (concejalToken) {
+            const dbRes = await pool.query(`
+                SELECT i.id_integrante, i.nombre_completo, i.id_bancada, i.id_comision, i.es_directiva,
+                       COALESCE(b.nombre, 'Independientes') AS bancada,
+                       COALESCE(b.nombre, 'Independientes') AS nombre_bancada,
+                       COALESCE(c.nombre, 'Sin Comisión') AS comision,
+                       COALESCE(c.nombre, 'Sin Comisión') AS nombre_comision
+                FROM integrantes i
+                LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
+                LEFT JOIN comisiones c ON i.id_comision = c.id_comision
+                WHERE i.token_sesion_activa = $1 AND COALESCE(i.activo, TRUE) = TRUE
+                LIMIT 1
+            `, [concejalToken]);
+
+            if (dbRes.rows.length > 0) {
+                const usuario = dbRes.rows[0];
+                sesionesActivas.set(concejalToken, { rol: 'concejal', usuario });
+                sesionPorConcejal.set(usuario.id_integrante, concejalToken);
+                return res.json({ rol: 'concejal', usuario });
+            }
+        }
+
         return res.status(401).json({ error: 'Sesión no válida o expirada.' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
     }
-    res.json({ rol: sesion.rol, usuario: sesion.usuario });
 });
 
 app.post('/api/sesion/salir', async (req, res) => {
@@ -620,6 +653,11 @@ app.post('/api/sesion/salir', async (req, res) => {
                     'UPDATE integrantes SET token_sesion_activa = NULL WHERE id_integrante = $1 AND token_sesion_activa = $2',
                     [idInt, concejalToken]
                 );
+            } else {
+                await pool.query(
+                    'UPDATE integrantes SET token_sesion_activa = NULL WHERE token_sesion_activa = $1',
+                    [concejalToken]
+                );
             }
         }
 
@@ -635,6 +673,7 @@ app.post('/api/admin/liberar-sesion/:id_integrante', verificarAdmin, async (req,
         limpiarSesionConcejalEnMemoria(idInt);
         await pool.query('UPDATE integrantes SET token_sesion_activa = NULL WHERE id_integrante = $1', [idInt]);
         res.json({ ok: true, mensaje: 'Sesión liberada correctamente.' });
+        emitirEventoTiempoReal('integrantes');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -650,15 +689,7 @@ app.post('/api/admin/sembrar-curules', verificarAdmin, async (req, res) => {
                 [nombre, ban, com, dir]
             );
         }
-        await pool.query(`
-            INSERT INTO asistencias (id_sesion, id_integrante, estado)
-            SELECT s.id_sesion, i.id_integrante, 'Ausente'
-            FROM sesiones s
-            CROSS JOIN integrantes i
-            WHERE COALESCE(i.activo, TRUE) = TRUE
-              AND (s.id_comision IS NULL OR s.id_comision = i.id_comision)
-            ON CONFLICT (id_sesion, id_integrante) DO NOTHING
-        `);
+        await asegurarCurulesYAsistencias(pool);
         emitirEventoTiempoReal('integrantes');
         emitirEventoTiempoReal('asistencias');
         res.json({ ok: true, mensaje: 'Curules cargadas correctamente.' });
@@ -783,10 +814,12 @@ app.put('/api/configuracion-visual', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 3. INTEGRANTES / CURULES (CON ALIAS COMPLETOS PARA EL HTML)
+// 3. INTEGRANTES / CURULES (CON AUTO-REPARACIÓN Y SINCRONIZACIÓN)
 // =====================================================================
 app.get('/api/integrantes', async (req, res) => {
     try {
+        await asegurarCurulesYAsistencias(pool);
+
         const result = await pool.query(`
             SELECT DISTINCT ON (LOWER(TRIM(i.nombre_completo)))
                    i.id_integrante,
@@ -820,7 +853,7 @@ app.get('/api/integrantes', async (req, res) => {
 
 app.post('/api/integrantes', verificarAdmin, async (req, res) => {
     try {
-        const { nombre_completo, id_bancada, id_comision, es_directiva, id_sesion } = req.body;
+        const { nombre_completo, id_bancada, id_comision, es_directiva } = req.body;
         if (!nombre_completo || !nombre_completo.trim()) {
             return res.status(400).json({ error: 'El nombre completo es obligatorio.' });
         }
@@ -845,22 +878,18 @@ app.post('/api/integrantes', verificarAdmin, async (req, res) => {
 
         const nuevo = inserted.rows[0];
 
-        if (id_sesion) {
-            const sesRes = await pool.query('SELECT id_comision FROM sesiones WHERE id_sesion = $1', [id_sesion]);
-            if (sesRes.rows.length > 0) {
-                const comSesion = sesRes.rows[0].id_comision;
-                if (!comSesion || comSesion === comId) {
-                    await pool.query(`
-                        INSERT INTO asistencias (id_sesion, id_integrante, estado)
-                        VALUES ($1, $2, 'Ausente')
-                        ON CONFLICT (id_sesion, id_integrante) DO NOTHING
-                    `, [id_sesion, nuevo.id_integrante]);
-                }
-            }
-        }
+        // Sincronizar asistencias en todas las sesiones compatibles
+        await pool.query(`
+            INSERT INTO asistencias (id_sesion, id_integrante, estado)
+            SELECT s.id_sesion, $1, 'Ausente'
+            FROM sesiones s
+            WHERE s.id_comision IS NULL OR s.id_comision = $2
+            ON CONFLICT (id_sesion, id_integrante) DO NOTHING
+        `, [nuevo.id_integrante, comId]);
 
         res.status(201).json(nuevo);
         emitirEventoTiempoReal('integrantes');
+        emitirEventoTiempoReal('asistencias');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -881,8 +910,18 @@ app.put('/api/integrantes/:id', verificarAdmin, async (req, res) => {
             RETURNING *
         `, [nombreLimpio, banId, comId, Boolean(es_directiva), id]);
 
+        // Asegurar que aparezca en asistencias si cambió de comisión
+        await pool.query(`
+            INSERT INTO asistencias (id_sesion, id_integrante, estado)
+            SELECT s.id_sesion, $1, 'Ausente'
+            FROM sesiones s
+            WHERE s.id_comision IS NULL OR s.id_comision = $2
+            ON CONFLICT (id_sesion, id_integrante) DO NOTHING
+        `, [id, comId]);
+
         res.json(updated.rows[0]);
         emitirEventoTiempoReal('integrantes');
+        emitirEventoTiempoReal('asistencias');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -895,6 +934,7 @@ app.delete('/api/integrantes/:id', verificarAdmin, async (req, res) => {
         await pool.query('DELETE FROM integrantes WHERE id_integrante = $1', [idInt]);
         res.json({ ok: true });
         emitirEventoTiempoReal('integrantes');
+        emitirEventoTiempoReal('asistencias');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -918,6 +958,8 @@ app.post('/api/sesiones', verificarAdmin, async (req, res) => {
         await client.query('BEGIN');
         const { titulo, tipo_sesion, id_comision } = req.body;
         const comId = id_comision ? parseInt(id_comision, 10) : null;
+
+        await asegurarCurulesYAsistencias(client);
 
         const sesRes = await client.query(`
             INSERT INTO sesiones (titulo, tipo_sesion, id_comision)
@@ -962,6 +1004,8 @@ app.delete('/api/sesiones/:id', verificarAdmin, async (req, res) => {
 
 app.get('/api/asistencias/:id_sesion', async (req, res) => {
     try {
+        await asegurarCurulesYAsistencias(pool);
+
         const result = await pool.query(`
             SELECT DISTINCT ON (a.id_integrante)
                    a.id_asistencia,
