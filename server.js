@@ -120,6 +120,7 @@ const cierresEnProceso = new Set();
 
 // Caché en memoria para logo y marca de agua
 let cacheConfigVisual = null;
+let tablaMocionesVerificada = false;
 
 // Clientes conectados en tiempo real (SSE)
 const clientesSSE = new Set();
@@ -175,6 +176,23 @@ const CURULES_INICIALES = [
     ['Paula Andrea Quintero', 1, 2, false],
     ['Cristian Camilo Navarro', 3, 2, false]
 ];
+
+async function asegurarTablaMociones(clientOrPool = pool) {
+    if (tablaMocionesVerificada) return;
+    await clientOrPool.query(`
+        CREATE TABLE IF NOT EXISTS mociones (
+            id_mocion SERIAL PRIMARY KEY,
+            id_sesion INT REFERENCES sesiones(id_sesion) ON DELETE CASCADE,
+            id_integrante INT REFERENCES integrantes(id_integrante) ON DELETE CASCADE,
+            tipo_mocion VARCHAR(100) NOT NULL,
+            estado VARCHAR(40) DEFAULT 'Activa',
+            fecha_solicitud TIMESTAMPTZ DEFAULT NOW(),
+            atendida_en TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_mociones_sesion ON mociones(id_sesion);
+    `);
+    tablaMocionesVerificada = true;
+}
 
 async function asegurarCurulesYAsistencias(clientOrPool = pool) {
     const activosRes = await clientOrPool.query('SELECT COUNT(*)::int AS total FROM integrantes WHERE COALESCE(activo, TRUE) = TRUE');
@@ -341,6 +359,8 @@ async function inicializarBaseDatos() {
             VALUES (1, TRUE, 'oro', 13, 560)
             ON CONFLICT (id) DO NOTHING;
         `);
+
+        tablaMocionesVerificada = true;
 
         const migraciones = [
             `ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS token_sesion_activa TEXT`,
@@ -1257,6 +1277,7 @@ const MOCIONES_PERMITIDAS = [
 
 app.get('/api/mociones/:id_sesion', async (req, res) => {
     try {
+        await asegurarTablaMociones(pool);
         const result = await pool.query(`
             SELECT m.id_mocion, m.id_sesion, m.id_integrante, m.tipo_mocion,
                    m.estado, m.fecha_solicitud, m.atendida_en,
@@ -1278,6 +1299,7 @@ app.get('/api/mociones/:id_sesion', async (req, res) => {
 app.post('/api/mociones', verificarConcejal, async (req, res) => {
     const client = await pool.connect();
     try {
+        await asegurarTablaMociones(client);
         await client.query('BEGIN');
         const { id_sesion, tipo_mocion } = req.body;
 
@@ -1326,6 +1348,7 @@ app.post('/api/mociones', verificarConcejal, async (req, res) => {
 
 app.put('/api/mociones/:id/atender', verificarAdmin, async (req, res) => {
     try {
+        await asegurarTablaMociones(pool);
         const updated = await pool.query(`
             UPDATE mociones
             SET estado = 'Atendida', atendida_en = NOW()
@@ -1536,28 +1559,48 @@ app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 6B. ASISTENTE DE INTELIGENCIA ARTIFICIAL (AYUDA Y PROPOSICIONES POR FOTO)
+// 6B. ASISTENTE DE INTELIGENCIA ARTIFICIAL (CONCEPTOS, REGLAMENTO Y USO)
 // =====================================================================
 function respuestaReglamentariaLocal(pregunta) {
     const q = normalizar(pregunta);
-    if (q.includes('proposicion') || q.includes('subir') || q.includes('radicar')) {
-        return 'Para subir una proposición: si eres Concejal, entra a la pestaña "Documentos", pulsa "Radicar Proposición", escribe el título, contenido y elige si será Pública o Privada. Si eres Administrador, puedes usar "Radicar Acto (Admin)" o "Foto a Proposición (IA)" para transcribirla automáticamente desde una imagen.';
+
+    if (q.includes('replica')) {
+        return '📌 **Moción de Réplica (2 min):** Se solicita cuando un concejal o su bancada son aludidos personalmente o se tergiversan sus palabras durante el debate. Permite responder de inmediato para aclarar la alusión.';
     }
-    if (q.includes('palabra') || q.includes('turno') || q.includes('hablar')) {
-        return 'Para pedir el uso de la palabra: ve a la pestaña "Uso de la Palabra", selecciona el motivo de tu intervención (Ordinaria 3 min, Vocero de Bancada 5 min o Réplica 2 min) y pulsa "Pedir Turno Ahora". El sistema asigna tu puesto por orden estricto de llegada.';
+    if (q.includes('suficiente ilustracion')) {
+        return '📌 **Moción de Suficiente Ilustración:** Se presenta cuando un tema ya ha sido ampliamente debatido y se solicita a la Presidencia cerrar la discusión para pasar directamente a la votación.';
     }
-    if (q.includes('mocion') || q.includes('replica') || q.includes('orden')) {
-        return 'Las mociones (Réplica, Orden, Suficiente Ilustración o Procedimiento) se solicitan desde la pestaña "Mociones". Al enviarla, se pausa de inmediato la intervención en curso y se emite una alerta sonora y visual en todo el recinto hasta que Presidencia la atienda.';
+    if (q.includes('mocion de orden') || (q.includes('orden') && q.includes('mocion'))) {
+        return '📌 **Moción de Orden:** Sirve para reclamar el cumplimiento estricto del Reglamento Interno, pedir que el orador se ciña al tema en debate o corregir una falla en el trámite de la sesión.';
     }
-    if (q.includes('votar') || q.includes('votacion')) {
-        return 'Cuando Presidencia abra una votación en la pestaña "Votación", verás la urna activa con las opciones SÍ, NO o ABSTENCIÓN. Tu voto es nominal, único y definitivo antes de que se agote el cronómetro.';
+    if (q.includes('procedimiento')) {
+        return '📌 **Moción de Procedimiento:** Se utiliza para solicitar verificación de quórum, aplazamiento de un punto, lectura de un documento o revisión del trámite reglamentario antes de decidir.';
     }
-    return 'Guía rápida del recinto: 1) Quórum: asistencia y bancadas; 2) Documentos: radicación y lectura de actos y proposiciones; 3) Mociones: interrupción reglamentaria inmediata; 4) Uso de la Palabra: turnos por orden de llegada; 5) Votación: voto nominal; 6) Comisiones y 7) Curules.';
+    if (q.includes('mocion') || q.includes('para que sirven')) {
+        return '⚡ **¿Para qué sirven las Mociones?**\nSon instrumentos reglamentarios que interrumpen de inmediato el debate para garantizar el orden y el derecho de defensa:\n• **Réplica:** Responder a alusiones personales o de bancada.\n• **Orden:** Exigir cumplimiento del reglamento o del tema.\n• **Suficiente Ilustración:** Pedir cerrar el debate y votar.\n• **Procedimiento:** Verificar quórum o trámite.';
+    }
+    if (q.includes('quorum')) {
+        return '🏛️ **¿Qué es el Quórum?**\nEs el número mínimo de concejales presentes requerido para actuar:\n• **Quórum Deliberatorio (1/4 parte):** Permite abrir sesión y debatir.\n• **Quórum Decisorio (Mayoría simple: mitad + 1):** Requerido para aprobar proposiciones, mociones o proyectos.';
+    }
+    if (q.includes('proposicion') || q.includes('acuerdo') || q.includes('radicar')) {
+        return '📄 **Proposiciones y Documentos:**\nUna **Proposición** es una iniciativa escrita que somete un concejal a consideración de la corporación (citaciones, solicitudes, modificaciones o declaraciones). Se radica en la pestaña **Documentos** y puede ser pública o privada.';
+    }
+    if (q.includes('bancada') || q.includes('comision')) {
+        return '👥 **Bancadas y Comisiones:**\n• **Bancadas:** Agrupación política de concejales (Gobierno, Oposición, Independientes) con derecho a vocería (5 min).\n• **Comisiones Permanentes (Primera y Segunda):** Estudian y dan primer debate a los proyectos según su materia antes de pasar a Plenaria.';
+    }
+    if (q.includes('palabra') || q.includes('turno')) {
+        return '🎙️ **Uso de la Palabra:**\nSe solicita en la pestaña **Uso de la Palabra** por orden estricto de llegada:\n• **Ordinaria:** 3 minutos.\n• **Vocero de Bancada:** 5 minutos.\n• **Réplica:** 2 minutos.';
+    }
+    if (q.includes('votar') || q.includes('votacion') || q.includes('empate')) {
+        return '🗳️ **Votación Nominal:**\nCada concejal emite un único voto (**SÍ**, **NO** o **ABSTENCIÓN**). Gana la mayoría simple. Si hay **empate**, el reglamento ordena repetir la votación una segunda vez; si persiste el empate, la iniciativa se archiva.';
+    }
+
+    return '🏛️ **Asistente Parlamentario:** Puedo ayudarte con el uso de la plataforma o explicarte conceptos del Concejo Municipal (tipos de mociones, quórum deliberatorio/decisorio, proposiciones, acuerdos, bancadas, comisiones y reglas de votación). ¿Qué tema deseas consultar?';
 }
 
 async function asistenteAyudaHandler(req, res) {
     try {
-        const { pregunta, rol } = req.body;
+        const { pregunta, rol, historial } = req.body;
         if (!pregunta || !pregunta.trim()) {
             return res.status(400).json({ error: 'Escribe una pregunta para el asistente.' });
         }
@@ -1566,26 +1609,34 @@ async function asistenteAyudaHandler(req, res) {
             return res.json({ respuesta: respuestaReglamentariaLocal(pregunta) });
         }
 
-        const rolNormalizado = rol === 'admin' ? 'Administrador / Secretaría' : 'Honorable Concejal';
+        const rolNormalizado = rol === 'admin' ? 'Administrador / Secretaría General' : 'Honorable Concejal';
 
         const systemInstruction = `
-Eres el asistente de ayuda de la plataforma del Concejo Municipal (Modelo Congreso - Fundación Creer y Merecer).
-Tu objetivo es explicar de forma clara, breve y práctica cómo usar la aplicación según el orden de las 7 secciones:
-1. Quórum: Control de asistencia y curules.
-2. Documentos: Consulta y radicación de actos y proposiciones en orden de registro.
-3. Mociones: Moción de Réplica, Moción de Orden, Moción de Suficiente Ilustración y Procedimiento. Detienen inmediatamente cualquier intervención en curso alertando a todo el recinto.
-4. Uso de la palabra: Solicitud de turno por orden de llegada y control de tiempo.
-5. Votación: Emisión de voto nominal (Sí, No, Abstención) cuando se abre votación.
-6. Comisiones: Gestión y seguimiento por comisión (Primera y Segunda).
-7. Curules: Administración de concejales, bancadas y sesiones activas.
+Eres el Asistente Parlamentario y Técnico oficial del Concejo Municipal de Ibagué (Modelo Concejo - Fundación Creer y Merecer, Ley 136 de 1994 y Reglamento Interno del Concejo).
 
-Usuario actual: ${rolNormalizado}. Responde en español, de forma directa y concisa.
+Cumples DOS funciones principales:
+1. **Asesoría Conceptual y Parlamentaria:** Explicas con claridad jurídica y pedagógica conceptos como:
+   - Quórum deliberatorio (1/4 parte para abrir y debatir) y quórum decisorio (mitad más uno para decidir).
+   - Tipos de mociones: Moción de Réplica (alusión personal/bancada), Moción de Orden (cumplimiento del reglamento/tema), Moción de Suficiente Ilustración (cerrar debate y votar) y Moción de Procedimiento (verificación de quórum/trámite).
+   - Diferencia entre Proposición, Proyecto de Acuerdo, Ponencia y Constancia.
+   - Funcionamiento de Comisiones Permanentes (Primera y Segunda), Plenaria, Mesa Directiva, Bancadas y Ley de Bancadas.
+   - Reglas de votación nominal, mayorías y desempate en dos rondas.
+2. **Guía de la Plataforma:** Explicas cómo usar las 7 secciones (1. Quórum, 2. Documentos, 3. Mociones, 4. Uso de la Palabra, 5. Votación, 6. Comisiones, 7. Curules).
+
+Reglas de respuesta:
+- Ten en cuenta el historial reciente de la conversación si el usuario hace preguntas de seguimiento (ej. "¿para qué sirven?", "¿cuánto tiempo dura?", "dame un ejemplo").
+- Usa viñetas claras, negritas en conceptos clave y párrafos cortos fáciles de leer en pantalla móvil o escritorio.
+- Usuario actual: ${rolNormalizado}. Responde siempre en español.
 `;
 
+        const contextoHistorial = Array.isArray(historial) && historial.length > 0
+            ? historial.slice(-6).map(m => `${m.emisor === 'user' ? 'Usuario' : 'Asistente'}: ${m.texto}`).join('\n') + `\nUsuario: ${pregunta.trim()}`
+            : pregunta.trim();
+
         const textoRespuesta = await consultarGemini({
-            contents: pregunta.trim(),
+            contents: contextoHistorial,
             systemInstruction,
-            temperature: 0.3
+            temperature: 0.35
         });
 
         res.json({ respuesta: textoRespuesta || respuestaReglamentariaLocal(pregunta) });
