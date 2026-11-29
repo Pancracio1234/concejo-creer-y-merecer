@@ -184,11 +184,18 @@ async function asegurarTablaMociones(clientOrPool = pool) {
             id_mocion SERIAL PRIMARY KEY,
             id_sesion INT REFERENCES sesiones(id_sesion) ON DELETE CASCADE,
             id_integrante INT REFERENCES integrantes(id_integrante) ON DELETE CASCADE,
+            id_admin INT,
+            nombre_solicitante VARCHAR(180),
+            cargo_solicitante VARCHAR(120),
             tipo_mocion VARCHAR(100) NOT NULL,
             estado VARCHAR(40) DEFAULT 'Activa',
             fecha_solicitud TIMESTAMPTZ DEFAULT NOW(),
             atendida_en TIMESTAMPTZ
         );
+        ALTER TABLE mociones ALTER COLUMN id_integrante DROP NOT NULL;
+        ALTER TABLE mociones ADD COLUMN IF NOT EXISTS id_admin INT;
+        ALTER TABLE mociones ADD COLUMN IF NOT EXISTS nombre_solicitante VARCHAR(180);
+        ALTER TABLE mociones ADD COLUMN IF NOT EXISTS cargo_solicitante VARCHAR(120);
         CREATE INDEX IF NOT EXISTS idx_mociones_sesion ON mociones(id_sesion);
     `);
     tablaMocionesVerificada = true;
@@ -298,6 +305,9 @@ async function inicializarBaseDatos() {
                 id_mocion SERIAL PRIMARY KEY,
                 id_sesion INT REFERENCES sesiones(id_sesion) ON DELETE CASCADE,
                 id_integrante INT REFERENCES integrantes(id_integrante) ON DELETE CASCADE,
+                id_admin INT,
+                nombre_solicitante VARCHAR(180),
+                cargo_solicitante VARCHAR(120),
                 tipo_mocion VARCHAR(100) NOT NULL,
                 estado VARCHAR(40) DEFAULT 'Activa',
                 fecha_solicitud TIMESTAMPTZ DEFAULT NOW(),
@@ -411,6 +421,10 @@ async function inicializarBaseDatos() {
             `CREATE UNIQUE INDEX IF NOT EXISTS idx_unico_turno_pendiente
              ON intervenciones (id_sesion, id_integrante)
              WHERE estado IN ('Pendiente', 'En Espera', 'En Curso')`,
+            `ALTER TABLE mociones ALTER COLUMN id_integrante DROP NOT NULL`,
+            `ALTER TABLE mociones ADD COLUMN IF NOT EXISTS id_admin INT`,
+            `ALTER TABLE mociones ADD COLUMN IF NOT EXISTS nombre_solicitante VARCHAR(180)`,
+            `ALTER TABLE mociones ADD COLUMN IF NOT EXISTS cargo_solicitante VARCHAR(120)`,
             `ALTER TABLE proyectos ALTER COLUMN codigo_radicado DROP NOT NULL`,
             `ALTER TABLE proyectos ALTER COLUMN id_autor DROP NOT NULL`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS visible_publico BOOLEAN DEFAULT TRUE`,
@@ -503,6 +517,15 @@ function obtenerUsuarioOpcional(req) {
     return null;
 }
 
+function verificarConcejalOAdmin(req, res, next) {
+    const sesion = obtenerUsuarioOpcional(req);
+    if (!sesion || (sesion.rol !== 'concejal' && sesion.rol !== 'admin')) {
+        return res.status(401).json({ error: 'Acceso denegado. Debe iniciar sesión como Honorable Concejal o Administrador.' });
+    }
+    req.sesionActiva = sesion;
+    next();
+}
+
 // =====================================================================
 // 1. AUTENTICACIÓN ÚNICA (ADMIN Y CONCEJAL CON SESIÓN ÚNICA POR DISPOSITIVO)
 // =====================================================================
@@ -520,9 +543,33 @@ app.post('/api/sesion/login', async (req, res) => {
 
             const token = crypto.randomBytes(24).toString('hex');
             const usuario = {
+                id_admin: null,
                 nombre_admin: nombre_admin.trim(),
                 cargo_admin: (cargo_admin || 'Secretaría General').trim()
             };
+
+            try {
+                const existeTablaAdmins = await pool.query(`
+                    SELECT EXISTS (
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = 'public' AND table_name = 'administradores_registro'
+                    ) AS existe
+                `);
+                if (existeTablaAdmins.rows[0]?.existe) {
+                    const regAdmin = await pool.query(
+                        `INSERT INTO administradores_registro (nombre_admin, cargo_admin)
+                         VALUES ($1, $2)
+                         RETURNING id_admin`,
+                        [usuario.nombre_admin, usuario.cargo_admin]
+                    );
+                    if (regAdmin.rows.length > 0) {
+                        usuario.id_admin = regAdmin.rows[0].id_admin;
+                    }
+                }
+            } catch (e) {
+                console.warn('⚠️ Registro opcional de administrador omitido:', e.message);
+            }
+
             sesionesActivas.set(token, { rol: 'admin', usuario });
             return res.json({ rol: 'admin', token, usuario });
         }
@@ -1266,7 +1313,7 @@ app.delete('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 5B. MOCIONES Y ALERTA GLOBAL DE INTERRUPCIÓN (INTERFAZ ÚNICA)
+// 5B. MOCIONES Y ALERTA GLOBAL DE INTERRUPCIÓN (CONCEJALES Y ADMIN)
 // =====================================================================
 const MOCIONES_PERMITIDAS = [
     'Moción de Réplica',
@@ -1278,25 +1325,67 @@ const MOCIONES_PERMITIDAS = [
 app.get('/api/mociones/:id_sesion', async (req, res) => {
     try {
         await asegurarTablaMociones(pool);
-        const result = await pool.query(`
-            SELECT m.id_mocion, m.id_sesion, m.id_integrante, m.tipo_mocion,
-                   m.estado, m.fecha_solicitud, m.atendida_en,
-                   i.nombre_completo,
-                   COALESCE(b.nombre, 'Independientes') AS bancada,
-                   COALESCE(b.nombre, 'Independientes') AS nombre_bancada
-            FROM mociones m
-            JOIN integrantes i ON m.id_integrante = i.id_integrante
-            LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
-            WHERE m.id_sesion = $1
-            ORDER BY m.id_mocion DESC
-        `, [req.params.id_sesion]);
+
+        const existeTablaAdmins = await pool.query(`
+            SELECT EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_name = 'administradores_registro'
+            ) AS existe
+        `);
+
+        const usarJoinAdmins = existeTablaAdmins.rows[0]?.existe;
+
+        const sql = usarJoinAdmins
+            ? `
+                SELECT m.id_mocion, m.id_sesion, m.id_integrante, m.id_admin, m.tipo_mocion,
+                       m.estado, m.fecha_solicitud, m.atendida_en,
+                       COALESCE(m.nombre_solicitante, i.nombre_completo, a.nombre_admin, 'Mesa Directiva') AS nombre_completo,
+                       COALESCE(m.nombre_solicitante, i.nombre_completo, a.nombre_admin, 'Mesa Directiva') AS solicitante,
+                       COALESCE(m.cargo_solicitante, a.cargo_admin) AS cargo_admin,
+                       CASE
+                           WHEN m.id_integrante IS NULL THEN COALESCE(m.cargo_solicitante, a.cargo_admin, 'Mesa Directiva')
+                           ELSE COALESCE(b.nombre, 'Independientes')
+                       END AS bancada,
+                       CASE
+                           WHEN m.id_integrante IS NULL THEN COALESCE(m.cargo_solicitante, a.cargo_admin, 'Mesa Directiva')
+                           ELSE COALESCE(b.nombre, 'Independientes')
+                       END AS nombre_bancada
+                FROM mociones m
+                LEFT JOIN integrantes i ON m.id_integrante = i.id_integrante
+                LEFT JOIN administradores_registro a ON m.id_admin = a.id_admin
+                LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
+                WHERE m.id_sesion = $1
+                ORDER BY m.id_mocion DESC
+            `
+            : `
+                SELECT m.id_mocion, m.id_sesion, m.id_integrante, m.id_admin, m.tipo_mocion,
+                       m.estado, m.fecha_solicitud, m.atendida_en,
+                       COALESCE(m.nombre_solicitante, i.nombre_completo, 'Mesa Directiva') AS nombre_completo,
+                       COALESCE(m.nombre_solicitante, i.nombre_completo, 'Mesa Directiva') AS solicitante,
+                       m.cargo_solicitante AS cargo_admin,
+                       CASE
+                           WHEN m.id_integrante IS NULL THEN COALESCE(m.cargo_solicitante, 'Mesa Directiva')
+                           ELSE COALESCE(b.nombre, 'Independientes')
+                       END AS bancada,
+                       CASE
+                           WHEN m.id_integrante IS NULL THEN COALESCE(m.cargo_solicitante, 'Mesa Directiva')
+                           ELSE COALESCE(b.nombre, 'Independientes')
+                       END AS nombre_bancada
+                FROM mociones m
+                LEFT JOIN integrantes i ON m.id_integrante = i.id_integrante
+                LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
+                WHERE m.id_sesion = $1
+                ORDER BY m.id_mocion DESC
+            `;
+
+        const result = await pool.query(sql, [req.params.id_sesion]);
         res.json(result.rows);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
-app.post('/api/mociones', verificarConcejal, async (req, res) => {
+app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
     const client = await pool.connect();
     try {
         await asegurarTablaMociones(client);
@@ -1320,19 +1409,39 @@ app.post('/api/mociones', verificarConcejal, async (req, res) => {
             WHERE id_sesion = $1 AND estado = 'En Curso'
         `, [id_sesion]);
 
+        const { rol, usuario } = req.sesionActiva;
+        const esAdmin = rol === 'admin';
+
+        const idIntegrante = esAdmin ? null : usuario.id_integrante;
+        const idAdmin = esAdmin ? (usuario.id_admin || null) : null;
+        const nombreSolicitante = esAdmin
+            ? (usuario.nombre_admin || 'Administrador')
+            : usuario.nombre_completo;
+        const cargoSolicitante = esAdmin
+            ? (usuario.cargo_admin || 'Mesa Directiva')
+            : null;
+        const bancadaEtiqueta = esAdmin
+            ? (usuario.cargo_admin || 'Mesa Directiva')
+            : (usuario.bancada || 'Independientes');
+
         const inserted = await client.query(`
-            INSERT INTO mociones (id_sesion, id_integrante, tipo_mocion, estado)
-            VALUES ($1, $2, $3, 'Activa')
+            INSERT INTO mociones (
+                id_sesion, id_integrante, id_admin,
+                nombre_solicitante, cargo_solicitante, tipo_mocion, estado
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 'Activa')
             RETURNING *
-        `, [id_sesion, req.concejal.id_integrante, tipoLimpio]);
+        `, [id_sesion, idIntegrante, idAdmin, nombreSolicitante, cargoSolicitante, tipoLimpio]);
 
         await client.query('COMMIT');
 
         const mocionCompleta = {
             ...inserted.rows[0],
-            nombre_completo: req.concejal.nombre_completo,
-            bancada: req.concejal.bancada,
-            nombre_bancada: req.concejal.bancada
+            nombre_completo: nombreSolicitante,
+            solicitante: nombreSolicitante,
+            cargo_admin: cargoSolicitante,
+            bancada: bancadaEtiqueta,
+            nombre_bancada: bancadaEtiqueta
         };
 
         res.status(201).json(mocionCompleta);
@@ -1616,11 +1725,11 @@ Eres el Asistente Parlamentario y Técnico oficial del Concejo Municipal de Ibag
 
 Cumples DOS funciones principales:
 1. **Asesoría Conceptual y Parlamentaria:** Explicas con claridad jurídica y pedagógica conceptos como:
-   - Quórum deliberatorio (1/4 parte para abrir y debatir) y quórum decisorio (mitad más uno para decidir).
-   - Tipos de mociones: Moción de Réplica (alusión personal/bancada), Moción de Orden (cumplimiento del reglamento/tema), Moción de Suficiente Ilustración (cerrar debate y votar) y Moción de Procedimiento (verificación de quórum/trámite).
-   - Diferencia entre Proposición, Proyecto de Acuerdo, Ponencia y Constancia.
-   - Funcionamiento de Comisiones Permanentes (Primera y Segunda), Plenaria, Mesa Directiva, Bancadas y Ley de Bancadas.
-   - Reglas de votación nominal, mayorías y desempate en dos rondas.
+  - Quórum deliberatorio (1/4 parte para abrir y debatir) y quórum decisorio (mitad más uno para decidir).
+  - Tipos de mociones: Moción de Réplica (alusión personal/bancada), Moción de Orden (cumplimiento del reglamento/tema), Moción de Suficiente Ilustración (cerrar debate y votar) y Moción de Procedimiento (verificación de quórum/trámite).
+  - Diferencia entre Proposición, Proyecto de Acuerdo, Ponencia y Constancia.
+  - Funcionamiento de Comisiones Permanentes (Primera y Segunda), Plenaria, Mesa Directiva, Bancadas y Ley de Bancadas.
+  - Reglas de votación nominal, mayorías y desempate en dos rondas.
 2. **Guía de la Plataforma:** Explicas cómo usar las 7 secciones (1. Quórum, 2. Documentos, 3. Mociones, 4. Uso de la Palabra, 5. Votación, 6. Comisiones, 7. Curules).
 
 Reglas de respuesta:
