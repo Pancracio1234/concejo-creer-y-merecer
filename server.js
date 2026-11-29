@@ -347,7 +347,6 @@ async function inicializarBaseDatos() {
             ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS ultimo_acceso TIMESTAMPTZ;
             ALTER TABLE integrantes ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE;
 
-            -- Limpiar tokens huérfanos tras reinicio del servidor para no bloquear curules
             UPDATE integrantes SET token_sesion_activa = NULL;
             UPDATE integrantes SET activo = TRUE WHERE activo IS NULL;
             UPDATE integrantes SET nombre_completo = TRIM(REGEXP_REPLACE(nombre_completo, '\\s+', ' ', 'g'));
@@ -602,7 +601,6 @@ app.get('/api/sesion/verificar', async (req, res) => {
             return res.json({ rol: sesion.rol, usuario: sesion.usuario });
         }
 
-        // Recuperar sesión de concejal si el contenedor se reinició pero el token sigue válido en BD
         const concejalToken = req.headers['x-concejal-token'];
         if (concejalToken) {
             const dbRes = await pool.query(`
@@ -826,7 +824,7 @@ app.get('/api/integrantes', async (req, res) => {
                    i.nombre_completo,
                    i.id_bancada,
                    i.id_comision,
-                   i.es_directiva,
+                   COALESCE(i.es_directiva, FALSE) AS es_directiva,
                    COALESCE(i.activo, TRUE) AS activo,
                    (i.token_sesion_activa IS NOT NULL) AS sesion_activa,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
@@ -878,7 +876,6 @@ app.post('/api/integrantes', verificarAdmin, async (req, res) => {
 
         const nuevo = inserted.rows[0];
 
-        // Sincronizar asistencias en todas las sesiones compatibles
         await pool.query(`
             INSERT INTO asistencias (id_sesion, id_integrante, estado)
             SELECT s.id_sesion, $1, 'Ausente'
@@ -910,7 +907,6 @@ app.put('/api/integrantes/:id', verificarAdmin, async (req, res) => {
             RETURNING *
         `, [nombreLimpio, banId, comId, Boolean(es_directiva), id]);
 
-        // Asegurar que aparezca en asistencias si cambió de comisión
         await pool.query(`
             INSERT INTO asistencias (id_sesion, id_integrante, estado)
             SELECT s.id_sesion, $1, 'Ausente'
@@ -1015,7 +1011,7 @@ app.get('/api/asistencias/:id_sesion', async (req, res) => {
                    i.nombre_completo,
                    i.id_bancada,
                    i.id_comision,
-                   i.es_directiva,
+                   COALESCE(i.es_directiva, FALSE) AS es_directiva,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
                    COALESCE(b.nombre, 'Independientes') AS nombre_bancada,
                    COALESCE(c.nombre, 'Sin Comisión') AS comision,
@@ -1393,13 +1389,15 @@ async function generarCodigoInterno(tipoDoc) {
     return `${prefijo}-${consecutivo}-${new Date().getFullYear()}`;
 }
 
-app.post('/api/proyectos/concejal', verificarConcejal, async (req, res) => {
+async function radicarProposicionConcejalHandler(req, res) {
     try {
         const {
             titulo,
             descripcion,
             id_comision_asignada,
+            id_comision,
             visible_publico,
+            es_publico,
             archivo_nombre,
             archivo_contenido
         } = req.body;
@@ -1409,8 +1407,10 @@ app.post('/api/proyectos/concejal', verificarConcejal, async (req, res) => {
         }
 
         const codigoInterno = await generarCodigoInterno('Proposición');
-        const comId = id_comision_asignada ? parseInt(id_comision_asignada, 10) : null;
-        const esPublico = visible_publico === true || visible_publico === 'true';
+        const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
+        const comId = rawCom ? parseInt(rawCom, 10) : null;
+        const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
+        const esPublico = rawVis === true || rawVis === 'true';
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
@@ -1432,12 +1432,18 @@ app.post('/api/proyectos/concejal', verificarConcejal, async (req, res) => {
             archivo_contenido || null
         ]);
 
-        res.status(201).json({ proyecto: inserted.rows[0] });
+        res.status(201).json({
+            proyecto: inserted.rows[0],
+            codigo_radicado: inserted.rows[0].codigo_radicado
+        });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
-});
+}
+
+app.post('/api/proyectos/concejal', verificarConcejal, radicarProposicionConcejalHandler);
+app.post('/api/proposiciones/radicar', verificarConcejal, radicarProposicionConcejalHandler);
 
 app.post('/api/proyectos', verificarAdmin, async (req, res) => {
     try {
@@ -1447,9 +1453,11 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             descripcion,
             id_autor,
             id_comision_asignada,
+            id_comision,
             tipo_documento,
             autor,
             visible_publico,
+            es_publico,
             archivo_nombre,
             archivo_contenido
         } = req.body;
@@ -1470,8 +1478,10 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             ? codigo_radicado.trim()
             : await generarCodigoInterno(tipoDoc);
 
-        const comId = id_comision_asignada ? parseInt(id_comision_asignada, 10) : null;
-        const esPublico = visible_publico !== false && visible_publico !== 'false';
+        const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
+        const comId = rawCom ? parseInt(rawCom, 10) : null;
+        const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
+        const esPublico = rawVis !== false && rawVis !== 'false';
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
@@ -1513,7 +1523,8 @@ app.put('/api/proyectos/:id/estado', verificarAdmin, async (req, res) => {
 
 app.put('/api/proyectos/:id/visibilidad', verificarAdmin, async (req, res) => {
     try {
-        const esPublico = Boolean(req.body.visible_publico);
+        const rawVis = req.body.visible_publico !== undefined ? req.body.visible_publico : req.body.es_publico;
+        const esPublico = Boolean(rawVis);
         await pool.query('UPDATE proyectos SET visible_publico = $1 WHERE id_proyecto = $2', [esPublico, req.params.id]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
@@ -1538,10 +1549,10 @@ app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
 function respuestaReglamentariaLocal(pregunta) {
     const q = normalizar(pregunta);
     if (q.includes('proposicion') || q.includes('subir') || q.includes('radicar')) {
-        return 'Para subir una proposición: si eres Concejal, entra a la pestaña "Documentos", pulsa "+ Radicar Proposición", escribe el título, contenido y elige si será Pública o Privada. Si eres Administrador, puedes usar "Radicar Acto (Admin)" o "Foto a Proposición (IA)" para transcribirla automáticamente desde una imagen.';
+        return 'Para subir una proposición: si eres Concejal, entra a la pestaña "Documentos", pulsa "Radicar Proposición", escribe el título, contenido y elige si será Pública o Privada. Si eres Administrador, puedes usar "Radicar Acto (Admin)" o "Foto a Proposición (IA)" para transcribirla automáticamente desde una imagen.';
     }
     if (q.includes('palabra') || q.includes('turno') || q.includes('hablar')) {
-        return 'Para pedir el uso de la palabra: ve a la pestaña "Uso de la Palabra", selecciona el motivo de tu intervención (Ordinaria 3 min, Vocero de Bancada 5 min o Réplica 2 min) y pulsa "Solicitar Turno". El sistema asigna tu puesto por orden estricto de llegada.';
+        return 'Para pedir el uso de la palabra: ve a la pestaña "Uso de la Palabra", selecciona el motivo de tu intervención (Ordinaria 3 min, Vocero de Bancada 5 min o Réplica 2 min) y pulsa "Pedir Turno Ahora". El sistema asigna tu puesto por orden estricto de llegada.';
     }
     if (q.includes('mocion') || q.includes('replica') || q.includes('orden')) {
         return 'Las mociones (Réplica, Orden, Suficiente Ilustración o Procedimiento) se solicitan desde la pestaña "Mociones". Al enviarla, se pausa de inmediato la intervención en curso y se emite una alerta sonora y visual en todo el recinto hasta que Presidencia la atienda.';
@@ -1552,7 +1563,7 @@ function respuestaReglamentariaLocal(pregunta) {
     return 'Guía rápida del recinto: 1) Quórum: asistencia y bancadas; 2) Documentos: radicación y lectura de actos y proposiciones; 3) Mociones: interrupción reglamentaria inmediata; 4) Uso de la Palabra: turnos por orden de llegada; 5) Votación: voto nominal; 6) Comisiones y 7) Curules.';
 }
 
-app.post('/api/ia/ayuda', async (req, res) => {
+async function asistenteAyudaHandler(req, res) {
     try {
         const { pregunta, rol } = req.body;
         if (!pregunta || !pregunta.trim()) {
@@ -1587,10 +1598,13 @@ Usuario actual: ${rolNormalizado}. Responde en español, de forma directa y conc
 
         res.json({ respuesta: textoRespuesta || respuestaReglamentariaLocal(pregunta) });
     } catch (err) {
-        console.error('Error en /api/ia/ayuda:', err);
+        console.error('Error en asistente IA:', err);
         res.json({ respuesta: respuestaReglamentariaLocal(req.body?.pregunta || '') });
     }
-});
+}
+
+app.post('/api/ia/ayuda', asistenteAyudaHandler);
+app.post('/api/ia/asistente', asistenteAyudaHandler);
 
 app.post('/api/ia/proposicion-desde-foto', verificarAdmin, async (req, res) => {
     try {
@@ -1598,7 +1612,17 @@ app.post('/api/ia/proposicion-desde-foto', verificarAdmin, async (req, res) => {
             return res.status(503).json({ error: 'Para usar Foto a Proposición con IA debes agregar la variable GEMINI_API_KEY en Render (Environment).' });
         }
 
-        const { imagen_base64, mime_type, autor, id_comision_asignada, visible_publico } = req.body;
+        const {
+            imagen_base64,
+            mime_type,
+            autor,
+            autor_manual,
+            id_comision_asignada,
+            id_comision,
+            visible_publico,
+            es_publico
+        } = req.body;
+
         if (!imagen_base64 || typeof imagen_base64 !== 'string') {
             return res.status(400).json({ error: 'Debe enviar una foto o imagen de la proposición.' });
         }
@@ -1655,15 +1679,18 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
 
         const tituloFinal = (datosIA.titulo || 'Proposición sin título').trim();
         const descripcionFinal = (datosIA.descripcion || '').trim();
-        const autorFinal = (autor && autor.trim())
-            ? autor.trim()
+        const autorInput = autor || autor_manual;
+        const autorFinal = (autorInput && autorInput.trim())
+            ? autorInput.trim()
             : (datosIA.autor_detectado && String(datosIA.autor_detectado).trim())
                 ? String(datosIA.autor_detectado).trim()
                 : 'Mesa Directiva';
 
         const codigoInterno = await generarCodigoInterno('Proposición');
-        const comId = id_comision_asignada ? parseInt(id_comision_asignada, 10) : null;
-        const esPublico = visible_publico !== false && visible_publico !== 'false';
+        const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
+        const comId = rawCom ? parseInt(rawCom, 10) : null;
+        const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
+        const esPublico = rawVis !== false && rawVis !== 'false';
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
