@@ -1318,8 +1318,7 @@ app.delete('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
 const MOCIONES_PERMITIDAS = [
     'Moción de Réplica',
     'Moción de Orden',
-    'Moción de Suficiente Ilustración',
-    'Moción de Procedimiento'
+    'Moción de Suficiente Ilustración'
 ];
 
 app.get('/api/mociones/:id_sesion', async (req, res) => {
@@ -1476,8 +1475,30 @@ app.put('/api/mociones/:id/atender', verificarAdmin, async (req, res) => {
     }
 });
 
+app.delete('/api/mociones/:id', verificarAdmin, async (req, res) => {
+    try {
+        await asegurarTablaMociones(pool);
+        const deleted = await pool.query(
+            'DELETE FROM mociones WHERE id_mocion = $1 RETURNING id_mocion, estado',
+            [req.params.id]
+        );
+
+        if (deleted.rows.length === 0) {
+            return res.status(404).json({ error: 'Moción no encontrada.' });
+        }
+
+        res.json({ ok: true });
+        if (deleted.rows[0].estado === 'Activa') {
+            emitirEventoTiempoReal('mocion_atendida', { id_mocion: deleted.rows[0].id_mocion });
+        }
+        emitirEventoTiempoReal('mociones');
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // =====================================================================
-// 6. DOCUMENTOS Y PROPOSICIONES (SIN RADICADO OBLIGATORIO)
+// 6. DOCUMENTOS Y PROPOSICIONES (SOLO ADMINISTRADORES RADICAN)
 // =====================================================================
 app.get('/api/proyectos', async (req, res) => {
     try {
@@ -1513,11 +1534,13 @@ async function generarCodigoInterno(tipoDoc) {
     return `${prefijo}-${consecutivo}-${new Date().getFullYear()}`;
 }
 
-async function radicarProposicionConcejalHandler(req, res) {
+async function radicarProposicionAdminHandler(req, res) {
     try {
         const {
             titulo,
             descripcion,
+            autor,
+            id_autor,
             id_comision_asignada,
             id_comision,
             visible_publico,
@@ -1530,11 +1553,18 @@ async function radicarProposicionConcejalHandler(req, res) {
             return res.status(400).json({ error: 'El título de la proposición es obligatorio.' });
         }
 
+        let nombreAutor = (autor && autor.trim()) ? autor.trim() : (req.admin?.nombre_admin || 'Mesa Directiva');
+        const autorId = id_autor ? parseInt(id_autor, 10) : null;
+        if (autorId) {
+            const auRes = await pool.query('SELECT nombre_completo FROM integrantes WHERE id_integrante = $1', [autorId]);
+            if (auRes.rows.length > 0) nombreAutor = auRes.rows[0].nombre_completo;
+        }
+
         const codigoInterno = await generarCodigoInterno('Proposición');
         const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
         const comId = rawCom ? parseInt(rawCom, 10) : null;
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
-        const esPublico = rawVis === true || rawVis === 'true';
+        const esPublico = rawVis !== false && rawVis !== 'false';
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
@@ -1548,8 +1578,8 @@ async function radicarProposicionConcejalHandler(req, res) {
             codigoInterno,
             titulo.trim(),
             (descripcion || '').trim(),
-            req.concejal.nombre_completo,
-            req.concejal.id_integrante,
+            nombreAutor,
+            autorId,
             comId,
             esPublico,
             archivo_nombre || null,
@@ -1566,8 +1596,8 @@ async function radicarProposicionConcejalHandler(req, res) {
     }
 }
 
-app.post('/api/proyectos/concejal', verificarConcejal, radicarProposicionConcejalHandler);
-app.post('/api/proposiciones/radicar', verificarConcejal, radicarProposicionConcejalHandler);
+app.post('/api/proyectos/concejal', verificarAdmin, radicarProposicionAdminHandler);
+app.post('/api/proposiciones/radicar', verificarAdmin, radicarProposicionAdminHandler);
 
 app.post('/api/proyectos', verificarAdmin, async (req, res) => {
     try {
@@ -1682,17 +1712,14 @@ function respuestaReglamentariaLocal(pregunta) {
     if (q.includes('mocion de orden') || (q.includes('orden') && q.includes('mocion'))) {
         return '📌 **Moción de Orden:** Sirve para reclamar el cumplimiento estricto del Reglamento Interno, pedir que el orador se ciña al tema en debate o corregir una falla en el trámite de la sesión.';
     }
-    if (q.includes('procedimiento')) {
-        return '📌 **Moción de Procedimiento:** Se utiliza para solicitar verificación de quórum, aplazamiento de un punto, lectura de un documento o revisión del trámite reglamentario antes de decidir.';
-    }
     if (q.includes('mocion') || q.includes('para que sirven')) {
-        return '⚡ **¿Para qué sirven las Mociones?**\nSon instrumentos reglamentarios que interrumpen de inmediato el debate para garantizar el orden y el derecho de defensa:\n• **Réplica:** Responder a alusiones personales o de bancada.\n• **Orden:** Exigir cumplimiento del reglamento o del tema.\n• **Suficiente Ilustración:** Pedir cerrar el debate y votar.\n• **Procedimiento:** Verificar quórum o trámite.';
+        return '⚡ **¿Para qué sirven las Mociones?**\nSon instrumentos reglamentarios que interrumpen de inmediato el debate para garantizar el orden y el derecho de defensa:\n• **Réplica:** Responder a alusiones personales o de bancada.\n• **Orden:** Exigir cumplimiento del reglamento o del tema.\n• **Suficiente Ilustración:** Pedir cerrar el debate y votar.';
     }
     if (q.includes('quorum')) {
         return '🏛️ **¿Qué es el Quórum?**\nEs el número mínimo de concejales presentes requerido para actuar:\n• **Quórum Deliberatorio (1/4 parte):** Permite abrir sesión y debatir.\n• **Quórum Decisorio (Mayoría simple: mitad + 1):** Requerido para aprobar proposiciones, mociones o proyectos.';
     }
     if (q.includes('proposicion') || q.includes('acuerdo') || q.includes('radicar')) {
-        return '📄 **Proposiciones y Documentos:**\nUna **Proposición** es una iniciativa escrita que somete un concejal a consideración de la corporación (citaciones, solicitudes, modificaciones o declaraciones). Se radica en la pestaña **Documentos** y puede ser pública o privada.';
+        return '📄 **Proposiciones y Documentos:**\nUna **Proposición** es una iniciativa escrita que se somete a consideración de la corporación (citaciones, solicitudes, modificaciones o declaraciones). La Secretaría General la radica en la pestaña **Documentos**.';
     }
     if (q.includes('bancada') || q.includes('comision')) {
         return '👥 **Bancadas y Comisiones:**\n• **Bancadas:** Agrupación política de concejales (Gobierno, Oposición, Independientes) con derecho a vocería (5 min).\n• **Comisiones Permanentes (Primera y Segunda):** Estudian y dan primer debate a los proyectos según su materia antes de pasar a Plenaria.';
@@ -1726,7 +1753,7 @@ Eres el Asistente Parlamentario y Técnico oficial del Concejo Municipal de Ibag
 Cumples DOS funciones principales:
 1. **Asesoría Conceptual y Parlamentaria:** Explicas con claridad jurídica y pedagógica conceptos como:
   - Quórum deliberatorio (1/4 parte para abrir y debatir) y quórum decisorio (mitad más uno para decidir).
-  - Tipos de mociones: Moción de Réplica (alusión personal/bancada), Moción de Orden (cumplimiento del reglamento/tema), Moción de Suficiente Ilustración (cerrar debate y votar) y Moción de Procedimiento (verificación de quórum/trámite).
+  - Tipos de mociones: Moción de Réplica (alusión personal/bancada), Moción de Orden (cumplimiento del reglamento/tema) y Moción de Suficiente Ilustración (cerrar debate y votar).
   - Diferencia entre Proposición, Proyecto de Acuerdo, Ponencia y Constancia.
   - Funcionamiento de Comisiones Permanentes (Primera y Segunda), Plenaria, Mesa Directiva, Bancadas y Ley de Bancadas.
   - Reglas de votación nominal, mayorías y desempate en dos rondas.
