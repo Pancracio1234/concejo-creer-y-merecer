@@ -1569,7 +1569,7 @@
 
     <script>
         // =====================================================================
-        // UTILIDAD DE SEGURIDAD CONTRA INYECCIÓN HTML / COMILLAS ROTAS
+        // UTILIDAD DE SEGURIDAD CONTRA INYECCIÓN HTML Y FORMATEO MARKDOWN IA
         // =====================================================================
         function escapeHTML(str) {
             if (str === null || str === undefined) return '';
@@ -1579,6 +1579,13 @@
                 .replace(/>/g, '&gt;')
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#39;');
+        }
+
+        function formatearMarkdownIA(texto) {
+            return escapeHTML(texto)
+                .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+                .replace(/\*(.+?)\*/g, '<em>$1</em>')
+                .replace(/\n/g, '<br>');
         }
 
         function sanitizarHTMLDocumento(html) {
@@ -1616,6 +1623,7 @@
         let mocionActivaGlobal = null;
         let votacionesGlobal = [];
         let votacionSeleccionadaId = null;
+        let historialChatIA = [];
 
         let intervaloSyncGlobal = null;
         let intervaloCuentaRegresivaUrna = null;
@@ -1833,7 +1841,6 @@
             document.body.classList.toggle('modo-admin', esModoAdmin);
             document.body.classList.toggle('modo-concejal', esModoConcejal);
 
-            // Ajustar ancho de cola de intervenciones cuando el cronómetro está oculto para concejales
             const panelCola = document.getElementById('panel-cola-intervenciones');
             if (panelCola) {
                 if (esModoConcejal) {
@@ -2039,7 +2046,16 @@
                                 if (timerInterval) {
                                     clearInterval(timerInterval);
                                     timerInterval = null;
+                                    finRelojAdmin = 0;
                                     actualizarEstadoVisualIndicador('pausado');
+                                    if (intervencionActivaId && esModoAdmin) {
+                                        const usado = Math.max(0, segundosBase - segundosRestantes);
+                                        fetchAdmin(`/api/intervenciones/${intervencionActivaId}`, {
+                                            method: 'PUT',
+                                            headers: { 'Content-Type': 'application/json' },
+                                            body: JSON.stringify({ tiempo_usado_seg: usado, estado: 'En Espera' })
+                                        }).catch(() => {});
+                                    }
                                 }
                             }
                             programarSyncSilencioso('mociones');
@@ -4076,80 +4092,103 @@
 
             const ronda = parseInt(votacion.ronda_numero, 10) || 1;
             const resultado = votacion.resultado_final || (
-                si > no ? 'APROBADA' : (no > si ? 'RECHAZADA' : (ronda >= 2 ? 'ARCHIVADA POR EMPATE' : 'EMPATE - REQUIERE REPETICIÓN'))
+                si > no ? 'ACEPTADA' : (no > si ? 'RECHAZADA' : (ronda >= 2 ? 'ARCHIVADA_SEGUNDO_EMPATE' : 'EMPATE_REPETIR'))
             );
 
-            let estilos = 'bg-slate-900 border-slate-500 text-slate-200';
-            let icono = 'fa-scale-balanced';
-            let tituloVeredicto = resultado;
-            let descripcionVeredicto = `Resultado oficial: ${si} votos SÍ, ${no} votos NO y ${abs} abstenciones (Total: ${total}).`;
-            let botonEmpateHtml = '';
-
-            if (resultado === 'APROBADA') {
-                estilos = 'bg-emerald-950/90 border-emerald-400 text-emerald-100';
-                icono = 'fa-circle-check text-emerald-400';
-                tituloVeredicto = 'INICIATIVA APROBADA POR MAYORÍA';
-            } else if (resultado === 'RECHAZADA') {
-                estilos = 'bg-rose-950/90 border-rose-400 text-rose-100';
-                icono = 'fa-circle-xmark text-rose-400';
-                tituloVeredicto = 'INICIATIVA NEGADA / RECHAZADA';
-            } else if (resultado === 'ARCHIVADA POR EMPATE') {
-                estilos = 'bg-rose-950/90 border-amber-400 text-amber-100';
-                icono = 'fa-box-archive text-amber-300';
-                tituloVeredicto = 'INICIATIVA ARCHIVADA POR EMPATE EN SEGUNDA RONDA';
-                descripcionVeredicto = `Persistió el empate (${si} SÍ vs ${no} NO) tras repetirse la votación. Por reglamento queda archivada definitivamente.`;
-            } else {
-                estilos = 'bg-amber-950/90 border-amber-400 text-amber-100';
-                icono = 'fa-scale-unbalanced text-amber-300';
-                tituloVeredicto = 'EMPATE EN VOTACIÓN (RONDA 1)';
-                descripcionVeredicto = `Empate registrado (${si} SÍ vs ${no} NO). Por reglamento debe repetirse la votación una segunda vez; de persistir el empate se archivará.`;
-                if (esModoAdmin) {
-                    botonEmpateHtml = `
-                        <button type="button" onclick="repetirVotacionPorEmpate(${votacion.id_votacion})" class="mt-3 btn-oro text-xs uppercase tracking-wider px-4 py-2.5 rounded-xl">
-                            <i class="fa-solid fa-rotate-right mr-1.5"></i> Abrir Segunda Ronda por Empate
-                        </button>
-                    `;
-                }
-            }
-
-            banner.className = `mb-5 p-4 rounded-2xl border-2 ${estilos}`;
-            banner.innerHTML = `
-                <div class="flex items-start gap-3">
-                    <i class="fa-solid ${icono} text-2xl mt-0.5 shrink-0"></i>
-                    <div class="flex-1">
-                        <span class="text-[10px] uppercase tracking-[0.2em] opacity-80 block">Veredicto Reglamentario</span>
-                        <h4 class="font-solemne text-base md:text-xl uppercase">${escapeHTML(tituloVeredicto)}</h4>
-                        <p class="text-xs opacity-90 mt-1">${escapeHTML(descripcionVeredicto)}</p>
-                        ${botonEmpateHtml}
+            if (resultado === 'ACEPTADA') {
+                banner.className = 'mb-5 p-4 rounded-2xl border-2 bg-emerald-950/85 border-emerald-400 text-emerald-100';
+                banner.innerHTML = `
+                    <div class="flex items-center gap-3">
+                        <i class="fa-solid fa-circle-check text-2xl md:text-3xl text-emerald-400 shrink-0"></i>
+                        <div>
+                            <span class="text-[10px] uppercase tracking-widest text-emerald-300 block">Veredicto Reglamentario Definitivo (Ronda ${ronda})</span>
+                            <h4 class="font-solemne text-base md:text-lg uppercase text-white">PROPOSICIÓN / ACUERDO APROBADO (${si} SÍ vs ${no} NO)</h4>
+                            <p class="text-xs text-emerald-200 mt-0.5">Mayoría afirmativa registrada en urna (${total} votos totales). El documento queda marcado como Aprobado.</p>
+                        </div>
                     </div>
-                </div>
-            `;
+                `;
+            } else if (resultado === 'RECHAZADA') {
+                banner.className = 'mb-5 p-4 rounded-2xl border-2 bg-rose-950/85 border-rose-500 text-rose-100';
+                banner.innerHTML = `
+                    <div class="flex items-center gap-3">
+                        <i class="fa-solid fa-circle-xmark text-2xl md:text-3xl text-rose-400 shrink-0"></i>
+                        <div>
+                            <span class="text-[10px] uppercase tracking-widest text-rose-300 block">Veredicto Reglamentario Definitivo (Ronda ${ronda})</span>
+                            <h4 class="font-solemne text-base md:text-lg uppercase text-white">PROPOSICIÓN / ACUERDO NEGADO Y ARCHIVADO (${no} NO vs ${si} SÍ)</h4>
+                            <p class="text-xs text-rose-200 mt-0.5">Mayoría negativa registrada en urna (${total} votos totales).</p>
+                        </div>
+                    </div>
+                `;
+            } else if (resultado === 'ARCHIVADA_ABSTENCION') {
+                banner.className = 'mb-5 p-4 rounded-2xl border-2 bg-slate-900/90 border-amber-400 text-amber-100';
+                banner.innerHTML = `
+                    <div class="flex items-center gap-3">
+                        <i class="fa-solid fa-folder-minus text-2xl md:text-3xl text-amber-300 shrink-0"></i>
+                        <div>
+                            <span class="text-[10px] uppercase tracking-widest text-amber-300 block">Veredicto Reglamentario (Ronda ${ronda})</span>
+                            <h4 class="font-solemne text-base md:text-lg uppercase text-white">ARCHIVADA POR ABSTENCIÓN MAYORITARIA (${abs} Abstenciones)</h4>
+                            <p class="text-xs text-amber-200 mt-0.5">Las abstenciones superaron los votos afirmativos y negativos (${si} SÍ, ${no} NO, ${abs} Abst.).</p>
+                        </div>
+                    </div>
+                `;
+            } else if (resultado === 'EMPATE_REPETIR') {
+                banner.className = 'mb-5 p-4 rounded-2xl border-2 bg-amber-950/85 border-amber-400 text-amber-100';
+                banner.innerHTML = `
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex items-center gap-3">
+                            <i class="fa-solid fa-scale-balanced text-2xl md:text-3xl text-amber-300 shrink-0"></i>
+                            <div>
+                                <span class="text-[10px] uppercase tracking-widest text-amber-300 block">Empate en Primera Ronda (${si} SÍ vs ${no} NO)</span>
+                                <h4 class="font-solemne text-base md:text-lg uppercase text-white">EMPATE TÉCNICO: DEBE REPETIRSE LA VOTACIÓN</h4>
+                                <p class="text-xs text-amber-200 mt-0.5">Conforme al Reglamento Interno, repita la votación. Si persiste el empate en segunda ronda, se archivará.</p>
+                            </div>
+                        </div>
+                        ${esModoAdmin ? `
+                            <button type="button" onclick="repetirVotacionPorEmpate(${votacion.id_votacion})" class="w-full sm:w-auto btn-oro text-xs uppercase tracking-wider px-4 py-2.5 rounded-xl">
+                                <i class="fa-solid fa-rotate-right mr-1.5"></i> Abrir 2da Ronda
+                            </button>
+                        ` : ''}
+                    </div>
+                `;
+            } else {
+                banner.className = 'mb-5 p-4 rounded-2xl border-2 bg-rose-950/90 border-rose-500 text-rose-100';
+                banner.innerHTML = `
+                    <div class="flex items-center gap-3">
+                        <i class="fa-solid fa-gavel text-2xl md:text-3xl text-rose-400 shrink-0"></i>
+                        <div>
+                            <span class="text-[10px] uppercase tracking-widest text-rose-300 block">Segundo Empate Consecutivo (Ronda ${ronda})</span>
+                            <h4 class="font-solemne text-base md:text-lg uppercase text-white">PROPOSICIÓN / ACUERDO ARCHIVADO POR DOBLE EMPATE (${si} SÍ vs ${no} NO)</h4>
+                            <p class="text-xs text-rose-200 mt-0.5">Al persistir el empate en la segunda votación, la iniciativa queda definitivamente archivada.</p>
+                        </div>
+                    </div>
+                `;
+            }
             banner.classList.remove('hidden');
         }
 
         function renderizarDetalleVotacion(votacion, votos) {
-            const tituloEl = document.getElementById('vot-visor-titulo');
-            const descEl = document.getElementById('vot-visor-desc');
-            const ambitoEl = document.getElementById('vot-visor-ambito');
-            const rondaEl = document.getElementById('vot-visor-ronda');
-            const proyectoBadgeEl = document.getElementById('vot-visor-proyecto-badge');
-            const estadoEl = document.getElementById('vot-visor-estado');
-            const controlesMesaEl = document.getElementById('vot-controles-mesa');
-            const cronoUrnaEl = document.getElementById('vot-cronometro-display');
+            const visorTitulo = document.getElementById('vot-visor-titulo');
+            const visorDesc = document.getElementById('vot-visor-desc');
+            const visorAmbito = document.getElementById('vot-visor-ambito');
+            const visorEstado = document.getElementById('vot-visor-estado');
+            const visorRonda = document.getElementById('vot-visor-ronda');
+            const visorProyectoBadge = document.getElementById('vot-visor-proyecto-badge');
+            const controlesMesa = document.getElementById('vot-controles-mesa');
+            const displayUrna = document.getElementById('vot-cronometro-display');
+            const listaNominal = document.getElementById('lista-votos-nominales');
+            const miVotoTexto = document.getElementById('mi-voto-actual-texto');
+            const botonesVoto = document.getElementById('botones-emitir-voto');
 
             if (!votacion) {
-                tituloEl.innerText = 'Sin votación activa en el recinto';
-                descEl.innerText = 'Presidencia o Secretaría General debe abrir una votación para habilitar la urna.';
-                ambitoEl.innerText = 'Recinto';
-                if (rondaEl) rondaEl.innerText = 'Ronda 1';
-                if (proyectoBadgeEl) proyectoBadgeEl.classList.add('hidden');
-                estadoEl.innerText = 'EN ESPERA';
-                estadoEl.className = 'bg-slate-800 text-slate-300 border border-white/15 text-[10px] uppercase px-2.5 py-0.5 rounded';
-                controlesMesaEl.innerHTML = '';
-                segundosRestantesUrna = 0;
+                visorTitulo.innerText = 'Sin votaciones activas en este momento';
+                visorDesc.innerText = 'Mesa Directiva puede abrir una urna desde el botón “Abrir Nueva Votación”.';
+                visorAmbito.innerText = 'Recinto';
+                visorEstado.innerText = 'EN ESPERA';
+                if (visorRonda) visorRonda.innerText = 'Ronda 1';
+                if (visorProyectoBadge) visorProyectoBadge.classList.add('hidden');
+                controlesMesa.innerHTML = '';
                 urnaExpiraEn = 0;
-                if (cronoUrnaEl) cronoUrnaEl.innerText = '--:--';
-                renderizarBannerVeredicto(null, 0, 0, 0, 0);
+                if (displayUrna) displayUrna.innerText = '--:--';
                 document.getElementById('res-votos-si').innerText = '0';
                 document.getElementById('res-votos-no').innerText = '0';
                 document.getElementById('res-votos-abs').innerText = '0';
@@ -4157,141 +4196,121 @@
                 document.getElementById('pct-votos-no').innerText = '0%';
                 document.getElementById('pct-votos-abs').innerText = '0%';
                 document.getElementById('total-votos-emitidos').innerText = '0';
-                document.getElementById('lista-votos-nominales').innerHTML = '<p class="text-center text-xs text-slate-400 py-8">No hay votos emitidos aún.</p>';
+                renderizarBannerVeredicto(null, 0, 0, 0, 0);
+                listaNominal.innerHTML = '<p class="text-center text-xs text-slate-400 py-8">Ningún voto emitido todavía.</p>';
                 return;
             }
 
-            tituloEl.innerText = votacion.titulo;
-            descEl.innerText = votacion.descripcion || 'Votación nominal ordinaria.';
-            ambitoEl.innerText = votacion.ambito || 'Plenaria';
-
             const rondaNum = parseInt(votacion.ronda_numero, 10) || 1;
-            if (rondaEl) {
-                rondaEl.innerText = rondaNum > 1 ? `Ronda ${rondaNum} (Desempate)` : 'Ronda 1';
-            }
+            visorTitulo.innerText = votacion.titulo;
+            visorDesc.innerText = votacion.descripcion || 'Votación nominal registrada en Secretaría General';
+            visorAmbito.innerText = votacion.ambito;
+            if (visorRonda) visorRonda.innerText = `Ronda ${rondaNum}`;
 
-            if (proyectoBadgeEl) {
-                if (votacion.codigo_radicado) {
-                    proyectoBadgeEl.innerText = `${votacion.tipo_documento || 'Acto'} • ${votacion.codigo_radicado}`;
-                    proyectoBadgeEl.classList.remove('hidden');
+            const codProy = votacion.proyecto_codigo || votacion.codigo_radicado;
+            const tipoProy = votacion.proyecto_tipo || votacion.tipo_documento;
+
+            if (visorProyectoBadge) {
+                if (votacion.id_proyecto && codProy) {
+                    visorProyectoBadge.innerHTML = `<i class="fa-solid fa-file-contract mr-1"></i> ${escapeHTML(tipoProy || 'Proyecto')} ${escapeHTML(codProy)}`;
+                    visorProyectoBadge.classList.remove('hidden');
                 } else {
-                    proyectoBadgeEl.classList.add('hidden');
+                    visorProyectoBadge.classList.add('hidden');
                 }
             }
 
-            const estaAbierta = votacion.estado === 'Abierta';
-            if (estaAbierta) {
-                segundosRestantesUrna = Math.max(0, parseInt(votacion.segundos_restantes ?? 0, 10));
-                urnaExpiraEn = segundosRestantesUrna > 0 ? (Date.now() + (segundosRestantesUrna * 1000)) : 0;
-                if (cronoUrnaEl) {
-                    cronoUrnaEl.innerText = formatearMMSS(segundosRestantesUrna);
-                    cronoUrnaEl.className = segundosRestantesUrna <= 10
-                        ? 'font-mono-digital text-xl md:text-3xl font-extrabold text-rose-400'
-                        : 'font-mono-digital text-xl md:text-3xl font-extrabold text-[#fff3c4]';
+            const abierta = votacion.estado === 'Abierta';
+            if (abierta) {
+                visorEstado.className = 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 text-[10px] uppercase px-2.5 py-0.5 rounded';
+                visorEstado.innerText = 'URNA ABIERTA';
+
+                if (votacion.segundos_restantes !== null && votacion.segundos_restantes !== undefined) {
+                    segundosRestantesUrna = parseInt(votacion.segundos_restantes, 10) || 0;
+                    urnaExpiraEn = Date.now() + (segundosRestantesUrna * 1000);
+                } else {
+                    segundosRestantesUrna = 0;
+                    urnaExpiraEn = 0;
                 }
+                if (displayUrna) displayUrna.innerText = formatearMMSS(segundosRestantesUrna);
             } else {
+                visorEstado.className = 'bg-rose-500/20 text-rose-300 border border-rose-400/50 text-[10px] uppercase px-2.5 py-0.5 rounded';
+                visorEstado.innerText = 'URNA CERRADA';
                 segundosRestantesUrna = 0;
                 urnaExpiraEn = 0;
-                if (cronoUrnaEl) {
-                    cronoUrnaEl.innerText = '00:00';
-                    cronoUrnaEl.className = 'font-mono-digital text-xl md:text-3xl font-extrabold text-rose-400';
+                if (displayUrna) {
+                    displayUrna.innerText = '00:00';
+                    displayUrna.className = 'font-mono-digital text-xl md:text-3xl font-extrabold text-rose-400';
                 }
             }
 
-            estadoEl.innerText = estaAbierta ? 'URNA ABIERTA' : 'URNA CERRADA';
-            estadoEl.className = estaAbierta
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 text-[10px] uppercase px-2.5 py-0.5 rounded'
-                : 'bg-rose-500/20 text-rose-300 border border-rose-400/50 text-[10px] uppercase px-2.5 py-0.5 rounded';
-
-            let htmlBotonesMesa = '';
-            if (votacion.id_proyecto) {
-                htmlBotonesMesa += `
-                    <button type="button" onclick="irAVerProyecto(${votacion.id_proyecto})" class="bg-[#0a162e] hover:bg-slate-900 text-[#fff3c4] border border-[#f3cf7a]/50 text-xs uppercase px-3 py-2 rounded-xl transition">
-                        <i class="fa-solid fa-file-lines mr-1"></i> Ver Documento
-                    </button>
-                `;
-            }
+            const btnVerDocumento = votacion.id_proyecto ? `
+                <button type="button" onclick="irAVerProyecto(${votacion.id_proyecto})" class="bg-white/10 hover:bg-[#f3cf7a] text-[#fff3c4] hover:text-slate-950 border border-[#f3cf7a]/50 text-xs uppercase tracking-wider px-3.5 py-2 rounded-xl transition">
+                    <i class="fa-solid fa-book-open mr-1"></i> Leer Documento
+                </button>
+            ` : '';
 
             if (esModoAdmin) {
-                if (estaAbierta) {
-                    htmlBotonesMesa += `
-                        <button type="button" onclick="cambiarEstadoVotacion(${votacion.id_votacion}, 'Cerrada')" class="bg-rose-600/25 hover:bg-rose-700 text-rose-200 hover:text-white border border-rose-400/50 text-xs uppercase px-3.5 py-2 rounded-xl transition">
-                            <i class="fa-solid fa-lock mr-1"></i> Cerrar Urna
-                        </button>
-                    `;
-                } else {
-                    htmlBotonesMesa += `
-                        <button type="button" onclick="cambiarEstadoVotacion(${votacion.id_votacion}, 'Abierta')" class="bg-emerald-600/25 hover:bg-emerald-700 text-emerald-200 hover:text-white border border-emerald-400/50 text-xs uppercase px-3.5 py-2 rounded-xl transition">
-                            <i class="fa-solid fa-lock-open mr-1"></i> Reabrir Urna
-                        </button>
-                    `;
-                }
-                htmlBotonesMesa += `
-                    <button type="button" onclick="eliminarVotacion(${votacion.id_votacion})" title="Eliminar votación" aria-label="Eliminar votación" class="bg-white/10 hover:bg-rose-800 text-slate-300 hover:text-white border border-white/15 text-xs uppercase px-3 py-2 rounded-xl transition">
-                        <i class="fa-solid fa-trash-can"></i>
-                    </button>
-                `;
+                controlesMesa.innerHTML = btnVerDocumento + (abierta
+                    ? `<button type="button" onclick="cambiarEstadoVotacion(${votacion.id_votacion}, 'Cerrada')" class="bg-rose-700 hover:bg-rose-600 text-white text-xs uppercase tracking-wider px-3.5 py-2 rounded-xl border border-rose-400/50 transition"><i class="fa-solid fa-lock mr-1"></i> Cerrar Urna</button>`
+                    : `<button type="button" onclick="cambiarEstadoVotacion(${votacion.id_votacion}, 'Abierta')" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs uppercase tracking-wider px-3.5 py-2 rounded-xl border border-emerald-300/50 transition"><i class="fa-solid fa-lock-open mr-1"></i> Reabrir Urna</button>`) +
+                    `<button type="button" onclick="eliminarVotacion(${votacion.id_votacion})" class="bg-white/10 hover:bg-rose-700 text-slate-300 hover:text-white text-xs px-3 py-2 rounded-xl transition" title="Eliminar votación"><i class="fa-solid fa-trash-can"></i></button>`;
+            } else {
+                controlesMesa.innerHTML = btnVerDocumento;
             }
-            controlesMesaEl.innerHTML = htmlBotonesMesa;
 
-            const si = votos.filter(v => v.opcion === 'SI').length;
-            const no = votos.filter(v => v.opcion === 'NO').length;
-            const abs = votos.filter(v => v.opcion === 'ABSTENCION').length;
+            let si = 0, no = 0, abs = 0;
+            votos.forEach(v => {
+                if (v.opcion === 'SI') si++;
+                else if (v.opcion === 'NO') no++;
+                else abs++;
+            });
             const total = votos.length;
-
             document.getElementById('res-votos-si').innerText = si;
             document.getElementById('res-votos-no').innerText = no;
             document.getElementById('res-votos-abs').innerText = abs;
             document.getElementById('total-votos-emitidos').innerText = total;
 
-            document.getElementById('pct-votos-si').innerText = total > 0 ? `${Math.round((si / total) * 100)}%` : '0%';
-            document.getElementById('pct-votos-no').innerText = total > 0 ? `${Math.round((no / total) * 100)}%` : '0%';
-            document.getElementById('pct-votos-abs').innerText = total > 0 ? `${Math.round((abs / total) * 100)}%` : '0%';
+            document.getElementById('pct-votos-si').innerText = total ? `${Math.round((si / total) * 100)}%` : '0%';
+            document.getElementById('pct-votos-no').innerText = total ? `${Math.round((no / total) * 100)}%` : '0%';
+            document.getElementById('pct-votos-abs').innerText = total ? `${Math.round((abs / total) * 100)}%` : '0%';
 
             renderizarBannerVeredicto(votacion, si, no, abs, total);
-
-            const miVotoTexto = document.getElementById('mi-voto-actual-texto');
-            const btnsVotoDiv = document.getElementById('botones-emitir-voto');
 
             if (esModoConcejal && usuarioActual) {
                 const miVoto = votos.find(v => Number(v.id_integrante) === Number(usuarioActual.id_integrante));
                 if (miVoto) {
                     const etiqueta = miVoto.opcion === 'SI' ? 'SÍ (POSITIVO)' : miVoto.opcion === 'NO' ? 'NO (NEGATIVO)' : 'ABSTENCIÓN';
-                    miVotoTexto.innerText = `VOTO REGISTRADO DEFINITIVO: ${etiqueta}`;
+                    miVotoTexto.innerText = `VOTO DEFINITIVO REGISTRADO: ${etiqueta}`;
                     miVotoTexto.className = miVoto.opcion === 'SI' ? 'text-sm uppercase text-emerald-400' : miVoto.opcion === 'NO' ? 'text-sm uppercase text-rose-400' : 'text-sm uppercase text-amber-300';
-                    btnsVotoDiv.classList.add('hidden');
-                } else if (!estaAbierta) {
-                    miVotoTexto.innerText = 'LA URNA SE ENCUENTRA CERRADA';
-                    miVotoTexto.className = 'text-sm uppercase text-rose-400';
-                    btnsVotoDiv.classList.add('hidden');
+                    botonesVoto.classList.add('opacity-40', 'pointer-events-none');
                 } else {
-                    miVotoTexto.innerText = 'HABILITADO PARA EMITIR SU ÚNICO VOTO';
+                    miVotoTexto.innerText = abierta ? 'Habilitado para emitir su único voto' : 'Urna cerrada';
                     miVotoTexto.className = 'text-sm uppercase text-[#fff3c4]';
-                    btnsVotoDiv.classList.remove('hidden');
+                    if (abierta) {
+                        botonesVoto.classList.remove('opacity-40', 'pointer-events-none');
+                    } else {
+                        botonesVoto.classList.add('opacity-40', 'pointer-events-none');
+                    }
                 }
             }
 
-            const listaNominalEl = document.getElementById('lista-votos-nominales');
             if (votos.length === 0) {
-                listaNominalEl.innerHTML = '<p class="text-center text-xs text-slate-400 py-8">Ningún Honorable Concejal ha depositado su voto aún.</p>';
+                listaNominal.innerHTML = '<p class="text-center text-xs text-slate-400 py-8">Ningún voto depositado todavía en esta urna.</p>';
             } else {
-                listaNominalEl.innerHTML = votos.map(v => {
-                    const badgeClass = v.opcion === 'SI'
-                        ? 'bg-emerald-500/25 text-emerald-300 border-emerald-400/60'
+                listaNominal.innerHTML = votos.map(v => {
+                    const badge = v.opcion === 'SI'
+                        ? '<span class="bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 text-xs uppercase px-3 py-1 rounded-lg">SÍ</span>'
                         : v.opcion === 'NO'
-                            ? 'bg-rose-500/25 text-rose-300 border-rose-400/60'
-                            : 'bg-amber-500/25 text-amber-200 border-amber-400/60';
-                    const textoOpcion = v.opcion === 'SI' ? 'SÍ' : v.opcion === 'NO' ? 'NO' : 'ABSTENCIÓN';
+                            ? '<span class="bg-rose-500/20 text-rose-300 border border-rose-400/50 text-xs uppercase px-3 py-1 rounded-lg">NO</span>'
+                            : '<span class="bg-amber-500/20 text-amber-200 border border-amber-400/50 text-xs uppercase px-3 py-1 rounded-lg">ABSTENCIÓN</span>';
 
                     return `
                         <div class="bg-[#071022]/95 border border-white/15 p-3 rounded-xl flex justify-between items-center gap-2">
-                            <div class="min-w-0">
-                                <p class="text-sm text-white truncate">H.C. ${escapeHTML(v.nombre_completo)}</p>
+                            <div>
+                                <p class="text-sm text-white">H.C. ${escapeHTML(v.nombre_completo)}</p>
                                 <p class="text-[11px] text-slate-300">${escapeHTML(v.bancada)} • Comisión ${escapeHTML(v.comision)}</p>
                             </div>
-                            <span class="text-xs uppercase px-3 py-1 rounded-lg border shrink-0 ${badgeClass}">
-                                ${textoOpcion}
-                            </span>
+                            ${badge}
                         </div>
                     `;
                 }).join('');
@@ -4299,12 +4318,12 @@
         }
 
         async function emitirVoto(opcion) {
-            if (votoEnCurso) return;
-            if (!votacionSeleccionadaId) return alert('No hay ninguna votación seleccionada.');
+            if (!votacionSeleccionadaId) return alert('No hay ninguna votación activa seleccionada.');
             if (!esModoConcejal || !concejalToken) return abrirPortalLogin();
+            if (votoEnCurso) return;
 
-            const etiquetaConfirm = opcion === 'SI' ? 'SÍ (POSITIVO)' : opcion === 'NO' ? 'NO (NEGATIVO)' : 'ABSTENCIÓN';
-            if (!confirm(`¿Confirma depositar su voto definitivo por "${etiquetaConfirm}"? Recuerde que solo se permite un voto por concejal y no podrá modificarse.`)) {
+            const etiqueta = opcion === 'SI' ? 'SÍ (POSITIVO)' : opcion === 'NO' ? 'NO (NEGATIVO)' : 'ABSTENCIÓN';
+            if (!confirm(`¿Confirma depositar su único voto definitivo como "${etiqueta}"? No podrá modificarlo después.`)) {
                 return;
             }
 
@@ -4319,11 +4338,10 @@
                 if (!res.ok) {
                     return alert(data.error || 'No se pudo registrar el voto.');
                 }
-
-                notificar(`🗳️ Voto definitivo registrado: ${opcion}`);
+                notificar(`🗳️ Voto definitivo registrado: ${etiqueta}`);
                 await cargarDetalleVotacion();
             } catch (err) {
-                alert('Error de conexión al votar: ' + err.message);
+                alert('Error de red al votar: ' + err.message);
             } finally {
                 votoEnCurso = false;
             }
@@ -4336,13 +4354,13 @@
                 body: JSON.stringify({ estado })
             });
             if (res.ok) {
-                notificar(estado === 'Cerrada' ? '🔒 Urna cerrada y veredicto emitido' : '🔓 Urna reabierta');
+                notificar(`Urna marcada como ${estado}`);
                 await cargarVotaciones();
             }
         }
 
         async function eliminarVotacion(id_votacion) {
-            if (!confirm('¿Confirma eliminar definitivamente esta votación y su registro de votos?')) return;
+            if (!confirm('¿Eliminar esta votación y todos sus registros nominales?')) return;
             const res = await fetchAdmin(`/api/votaciones/${id_votacion}`, { method: 'DELETE' });
             if (res.ok) {
                 votacionSeleccionadaId = null;
@@ -4352,60 +4370,21 @@
         }
 
         // =====================================================================
-        // 6. DOCUMENTOS, PROPOSICIONES (CONCEJAL / IA) Y VISOR EN VIVO
+        // 6. DOCUMENTOS, IA FOTO A PROPOSICIÓN Y VISOR DIRECTO EN PANTALLA
         // =====================================================================
         function toggleFormularioProyecto() {
             if (!esModoAdmin) return abrirPortalLogin();
-            document.getElementById('panel-form-foto-ia').classList.add('hidden');
+            document.getElementById('panel-form-foto-ia')?.classList.add('hidden');
             document.getElementById('panel-form-proyecto').classList.toggle('hidden');
         }
 
         function toggleFormularioFotoIA() {
             if (!esModoAdmin) return abrirPortalLogin();
-            document.getElementById('panel-form-proyecto').classList.add('hidden');
+            document.getElementById('panel-form-proyecto')?.classList.add('hidden');
             document.getElementById('panel-form-foto-ia').classList.toggle('hidden');
         }
 
-        function filtrarProyectos(comision) {
-            filtroComisionActual = comision;
-            document.querySelectorAll('.filtro-proy-btn').forEach(btn => {
-                btn.classList.remove('bg-[#f3cf7a]', 'text-slate-950', 'shadow');
-                btn.classList.add('bg-white/10', 'text-slate-200');
-            });
-            const btnActivo = document.getElementById(`filtro-${comision}`);
-            if (btnActivo) {
-                btnActivo.classList.add('bg-[#f3cf7a]', 'text-slate-950', 'shadow');
-                btnActivo.classList.remove('bg-white/10', 'text-slate-200');
-            }
-            renderizarProyectos();
-        }
-
-        function prepararArchivoParaSubida(file) {
-            return new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = async (ev) => {
-                    const base64 = ev.target.result;
-                    let htmlConvertido = null;
-                    if (file.name.toLowerCase().endsWith('.docx') && typeof mammoth !== 'undefined') {
-                        try {
-                            const arrayBuffer = await file.arrayBuffer();
-                            const resMammoth = await mammoth.convertToHtml({ arrayBuffer });
-                            htmlConvertido = resMammoth.value;
-                        } catch (e) {}
-                    }
-                    resolve({
-                        archivo_nombre: file.name,
-                        archivo_tipo: file.type,
-                        archivo_base64: base64,
-                        archivo_html: htmlConvertido
-                    });
-                };
-                reader.onerror = reject;
-                reader.readAsDataURL(file);
-            });
-        }
-
-        function comprimirFotoProposicion(file, maxDim = 1600) {
+        function optimizarFotoDocumento(file, maxDim = 1600) {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onerror = reject;
@@ -4428,7 +4407,10 @@
                         canvas.height = height;
                         const ctx = canvas.getContext('2d');
                         ctx.drawImage(img, 0, 0, width, height);
-                        resolve(canvas.toDataURL('image/jpeg', 0.85));
+                        resolve({
+                            base64: canvas.toDataURL('image/jpeg', 0.85),
+                            mime_type: 'image/jpeg'
+                        });
                     };
                     img.src = ev.target.result;
                 };
@@ -4439,154 +4421,88 @@
         async function enviarProposicionDesdeFotoIA() {
             if (!esModoAdmin) return abrirPortalLogin();
             const fileInput = document.getElementById('ia-foto-input');
-            const file = fileInput.files[0];
-            if (!file) return alert('Por favor seleccione o tome la fotografía de la proposición.');
-
-            const autor = document.getElementById('ia-foto-autor').value.trim();
+            const autorManual = document.getElementById('ia-foto-autor').value.trim();
             const id_comision = document.getElementById('ia-foto-comision').value || null;
             const es_publico = document.getElementById('ia-foto-visibilidad').value === 'true';
             const btn = document.getElementById('btn-procesar-foto-ia');
 
-            btn.disabled = true;
-            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1.5"></i> Analizando foto con Gemini IA...';
+            if (!fileInput.files || !fileInput.files[0]) {
+                return alert('Seleccione o tome una fotografía de la proposición.');
+            }
+
+            if (btn) btn.disabled = true;
+            notificar('🤖 Gemini IA leyendo y transcribiendo la proposición...');
 
             try {
-                const imagen_base64 = await comprimirFotoProposicion(file, 1600);
-                const res = await fetchAdmin('/api/ia/proposicion-desde-foto', {
+                const { base64, mime_type } = await optimizarFotoDocumento(fileInput.files[0], 1600);
+                const res = await fetchAdmin('/api/ia/proposicion-foto', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        imagen_base64,
-                        autor,
+                        imagen_base64: base64,
+                        mime_type,
+                        autor: autorManual,
                         id_comision,
                         es_publico
                     })
                 });
                 const data = await res.json();
                 if (!res.ok) {
-                    return alert('Error con IA: ' + (data.error || 'No se pudo procesar la imagen.'));
+                    return alert('Error al procesar con IA: ' + (data.error || 'Desconocido'));
                 }
 
                 fileInput.value = '';
                 document.getElementById('ia-foto-autor').value = '';
                 document.getElementById('panel-form-foto-ia').classList.add('hidden');
-
-                proyectoSeleccionadoId = data.id_proyecto;
-                notificar('✨ Proposición transcrita por IA y radicada oficialmente');
+                notificar(`✅ Proposición transcrita y radicada como ${data.codigo_radicado}`);
                 await cargarProyectos(false);
+                if (data.id_proyecto) await seleccionarDocumentoEnVisor(data.id_proyecto);
             } catch (err) {
-                alert('Error al procesar fotografía con IA: ' + err.message);
+                alert('Error al procesar la imagen con IA: ' + err.message);
             } finally {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles mr-1.5"></i> Analizar Foto y Radicar con IA';
+                if (btn) btn.disabled = false;
             }
         }
 
-        async function crearProyecto() {
-            const tipo_documento = document.getElementById('proy-tipo').value;
-            const codigo_radicado = document.getElementById('proy-codigo').value.trim();
-            const titulo = document.getElementById('proy-titulo').value;
-            const descripcion = document.getElementById('proy-descripcion').value;
-            const id_comision = document.getElementById('proy-comision').value || null;
-            const id_autor = document.getElementById('proy-autor').value || null;
-            const es_publico = document.getElementById('proy-visibilidad').value === 'true';
-            const fileInput = document.getElementById('proy-archivo');
-            const file = fileInput.files[0];
-
-            if (!titulo.trim()) return alert('Por favor ingrese el Título u Epígrafe.');
-
-            const btn = document.getElementById('btn-crear-proyecto');
-            btn.disabled = true;
-            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1.5"></i> Radicando...';
-
-            try {
-                let datosArchivo = { archivo_nombre: null, archivo_tipo: null, archivo_base64: null, archivo_html: null };
-                if (file) {
-                    datosArchivo = await prepararArchivoParaSubida(file);
-                }
-
-                const res = await fetchAdmin('/api/proyectos', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        tipo_documento,
-                        codigo_radicado,
-                        titulo,
-                        descripcion,
-                        id_comision,
-                        id_autor,
-                        es_publico,
-                        ...datosArchivo
-                    })
-                });
-                const data = await res.json();
-                if (!res.ok) {
-                    return alert('Error al radicar: ' + (data.error || 'Error desconocido'));
-                }
-
-                document.getElementById('proy-codigo').value = '';
-                document.getElementById('proy-titulo').value = '';
-                document.getElementById('proy-descripcion').value = '';
-                fileInput.value = '';
-                document.getElementById('panel-form-proyecto').classList.add('hidden');
-
-                proyectoSeleccionadoId = data.id_proyecto;
-                notificar('📜 Documento radicado oficialmente');
-                await cargarProyectos(false);
-            } catch (err) {
-                alert('Error al procesar el documento: ' + err.message);
-            } finally {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="fa-solid fa-save mr-1.5"></i> Radicar y Proyectar';
+        function filtrarProyectos(comision) {
+            filtroComisionActual = comision;
+            document.querySelectorAll('.filtro-proy-btn').forEach(btn => {
+                btn.classList.remove('bg-[#f3cf7a]', 'text-slate-950', 'shadow');
+                btn.classList.add('bg-white/10', 'text-slate-200', 'border', 'border-white/15');
+            });
+            const active = document.getElementById(`filtro-${comision}`);
+            if (active) {
+                active.classList.add('bg-[#f3cf7a]', 'text-slate-950', 'shadow');
+                active.classList.remove('bg-white/10', 'text-slate-200', 'border', 'border-white/15');
             }
-        }
-
-        async function toggleVisibilidadProyecto(id_proyecto, nuevoEsPublico) {
-            if (!esModoAdmin) return abrirPortalLogin();
-            try {
-                const res = await fetchAdmin(`/api/proyectos/${id_proyecto}/visibilidad`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ es_publico: nuevoEsPublico })
-                });
-                if (!res.ok) {
-                    const data = await res.json();
-                    return alert('No se pudo cambiar la visibilidad: ' + (data.error || 'Error'));
-                }
-                notificar(nuevoEsPublico ? '🌐 Documento ahora es PÚBLICO' : '🔒 Documento ahora es PRIVADO');
-                await cargarProyectos(false);
-            } catch (err) {
-                alert('Error de red: ' + err.message);
-            }
+            renderizarProyectos();
         }
 
         async function cargarProyectos(silencioso = false) {
-            try {
-                const headers = {};
-                if (esModoAdmin && adminToken) headers['x-admin-token'] = adminToken;
-                if (esModoConcejal && concejalToken) headers['x-concejal-token'] = concejalToken;
+            const headers = {};
+            if (adminToken) headers['x-admin-token'] = adminToken;
+            if (concejalToken) headers['x-concejal-token'] = concejalToken;
 
-                const res = await fetch('/api/proyectos', { headers });
-                if (!res.ok) return;
-                const nuevos = await res.json();
+            const etiquetaVista = document.getElementById('etiqueta-vista-docs');
+            if (etiquetaVista) {
+                if (esModoAdmin) etiquetaVista.innerText = 'Vista Administrador (Todos)';
+                else if (esModoConcejal) etiquetaVista.innerText = 'Vista Concejal (Públicos y Privados)';
+                else etiquetaVista.innerText = 'Vista Pública (Solo Públicos)';
+            }
 
-                const etiquetaVista = document.getElementById('etiqueta-vista-docs');
-                if (etiquetaVista) {
-                    etiquetaVista.innerText = esModoAdmin
-                        ? 'Vista Total (Admin)'
-                        : esModoConcejal
-                            ? 'Vista Concejal (Públicos y Privados)'
-                            : 'Vista Pública';
-                }
+            const res = await fetch('/api/proyectos', { headers });
+            if (!res.ok) return;
+            const nuevosProyectos = await res.json();
 
-                const hashActual = JSON.stringify(nuevos.map(p => `${p.id_proyecto}:${p.estado}:${p.es_publico}:${p.titulo}:${p.resultado_votacion || ''}`));
-                if (silencioso && hashActual === ultimoHashProyectos) return;
-                ultimoHashProyectos = hashActual;
+            const hashActual = JSON.stringify(nuevosProyectos.map(p => `${p.id_proyecto}:${p.titulo}:${p.comision}:${p.es_publico}:${p.resultado_votacion}:${p.estado}`));
+            if (silencioso && hashActual === ultimoHashProyectos) {
+                return;
+            }
+            ultimoHashProyectos = hashActual;
 
-                proyectosGlobal = nuevos;
-                actualizarSelectProyectosVotacion();
-                renderizarProyectos();
-            } catch (err) {}
+            proyectosGlobal = nuevosProyectos;
+            actualizarSelectProyectosVotacion();
+            renderizarProyectos();
         }
 
         function renderizarProyectos() {
@@ -4598,247 +4514,321 @@
             document.getElementById('contador-docs').innerText = filtrados.length;
 
             if (filtrados.length === 0) {
-                listaLateral.innerHTML = `<div class="panel-institucional p-8 rounded-2xl text-center text-xs text-slate-300">No hay documentos en esta sección.</div>`;
-                limpiarVisor();
+                listaLateral.innerHTML = `<div class="panel-institucional p-6 rounded-2xl text-center text-slate-300 text-xs">No hay documentos radicados en este filtro.</div>`;
+                mostrarMensajeVacioEnVisor();
                 return;
             }
 
-            if (!proyectoSeleccionadoId || !filtrados.some(p => p.id_proyecto === proyectoSeleccionadoId)) {
-                proyectoSeleccionadoId = filtrados[0].id_proyecto;
-            }
-
-            listaLateral.innerHTML = filtrados.map((p, idx) => {
+            listaLateral.innerHTML = filtrados.map(p => {
                 const seleccionado = p.id_proyecto === proyectoSeleccionadoId;
-                const tipo = p.tipo_documento || 'Proyecto de Acuerdo';
-                const esProp = tipo === 'Proposición';
+                const tipoDoc = p.tipo_documento || 'Proyecto de Acuerdo';
+                const esProposicion = tipoDoc === 'Proposición';
                 const esPrivado = p.es_publico === false;
-                const iconoArchivo = p.tiene_archivo ? `<i class="fa-solid fa-paperclip text-[#f3cf7a] ml-1" title="Contiene archivo adjunto"></i>` : '';
+                const tieneAdjunto = Boolean(p.tiene_adjunto || p.tiene_archivo);
 
-                const badgeVisibilidad = esPrivado
-                    ? `<span class="text-[9px] uppercase px-2 py-0.5 rounded bg-rose-500/25 text-rose-200 border border-rose-400/50"><i class="fa-solid fa-lock mr-1"></i>Privado</span>`
-                    : `<span class="text-[9px] uppercase px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"><i class="fa-solid fa-globe mr-1"></i>Público</span>`;
-
-                const badgeResultado = p.resultado_votacion === 'APROBADA'
-                    ? `<span class="text-[9px] uppercase px-2 py-0.5 rounded bg-emerald-500 text-slate-950 font-bold"><i class="fa-solid fa-check mr-1"></i>Aprobado</span>`
-                    : p.resultado_votacion === 'RECHAZADA'
-                        ? `<span class="text-[9px] uppercase px-2 py-0.5 rounded bg-rose-600 text-white font-bold"><i class="fa-solid fa-xmark mr-1"></i>Negado</span>`
-                        : '';
+                let badgeResultado = '';
+                const resVot = p.resultado_votacion || (p.estado === 'Aprobado' ? 'ACEPTADA' : p.estado === 'Archivado' ? 'RECHAZADA' : null);
+                if (resVot === 'ACEPTADA') {
+                    badgeResultado = '<span class="bg-emerald-500/25 text-emerald-300 border border-emerald-400/50 text-[9px] uppercase px-2 py-0.5 rounded">Aprobada</span>';
+                } else if (resVot && resVot !== 'EMPATE_REPETIR') {
+                    badgeResultado = '<span class="bg-rose-500/25 text-rose-300 border border-rose-400/50 text-[9px] uppercase px-2 py-0.5 rounded">Archivada</span>';
+                }
 
                 return `
-                    <div onclick="seleccionarProyectoParaVisor(${p.id_proyecto})" class="cursor-pointer p-3.5 md:p-4 rounded-2xl border-2 transition ${
-                        seleccionado ? 'bg-[#12264d] border-[#f3cf7a] shadow-lg' : 'bg-[#09152e]/95 border-white/15 hover:border-[#f3cf7a]/55'
-                    }">
-                        <div class="flex justify-between items-start gap-2 mb-1.5">
-                            <div class="flex items-center gap-1.5 flex-wrap">
-                                <span class="font-mono-digital text-[10px] font-extrabold bg-[#050b18] text-[#fff3c4] border border-[#f3cf7a]/45 px-2 py-0.5 rounded">
-                                    #${idx + 1}
-                                </span>
-                                <span class="text-[10px] uppercase px-2 py-0.5 rounded ${esProp ? 'bg-[#f3cf7a] text-slate-950' : 'bg-[#1e3a8a] text-white'}">
-                                    ${escapeHTML(tipo)}
-                                </span>
-                                ${badgeVisibilidad}
+                    <div onclick="seleccionarDocumentoEnVisor(${p.id_proyecto})"
+                         class="cursor-pointer p-3.5 md:p-4 rounded-2xl border-2 transition ${
+                             seleccionado
+                             ? 'bg-gradient-to-br from-[#2b220c] via-[#1b2238] to-[#0c1933] border-[#f3cf7a] shadow-lg'
+                             : 'bg-[#0a162e]/95 border-white/15 hover:border-[#f3cf7a]/55'
+                         }">
+                        <div class="flex justify-between items-center mb-1.5 gap-1 flex-wrap">
+                            <div class="flex items-center gap-1 flex-wrap">
+                                <span class="text-[10px] uppercase px-2 py-0.5 rounded ${
+                                    esProposicion ? 'bg-[#f3cf7a] text-slate-950' : 'bg-blue-600 text-white'
+                                }">${escapeHTML(tipoDoc)}</span>
+                                ${esPrivado
+                                    ? '<span class="bg-rose-500/25 text-rose-200 border border-rose-400/50 text-[9px] uppercase px-2 py-0.5 rounded"><i class="fa-solid fa-lock mr-1"></i>Privado</span>'
+                                    : '<span class="bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 text-[9px] uppercase px-2 py-0.5 rounded"><i class="fa-solid fa-globe mr-1"></i>Público</span>'
+                                }
                                 ${badgeResultado}
                             </div>
-                            <span class="text-[11px] font-mono-digital font-bold text-slate-200 shrink-0">${escapeHTML(p.codigo_radicado)}</span>
+                            <span class="text-[10px] text-[#fff3c4] bg-white/10 px-2 py-0.5 rounded">Comisión ${escapeHTML(p.comision)}</span>
                         </div>
-                        <h5 class="text-sm text-white leading-snug line-clamp-2 mb-2">${escapeHTML(p.titulo)} ${iconoArchivo}</h5>
-                        <div class="flex justify-between items-center text-[11px] text-slate-300 border-t border-white/10 pt-2">
-                            <span class="truncate max-w-[165px]">${escapeHTML(p.autor)}</span>
-                            <span class="text-[#fff3c4] shrink-0">${escapeHTML(p.estado)}</span>
+                        <p class="font-mono-digital text-xs font-extrabold text-[#fff3c4]">${escapeHTML(p.codigo_radicado)}</p>
+                        <h4 class="text-sm text-white line-clamp-2 mt-0.5">${escapeHTML(p.titulo)}</h4>
+                        <div class="flex justify-between items-center mt-3 pt-2 border-t border-white/15 text-[11px] text-slate-300">
+                            <span class="truncate pr-2"><i class="fa-solid fa-user-tie mr-1 text-[#f3cf7a]"></i>${escapeHTML(p.autor)}</span>
+                            ${tieneAdjunto
+                                ? `<span class="text-emerald-300 shrink-0"><i class="fa-solid fa-paperclip mr-1"></i>${escapeHTML((p.archivo_nombre || '').split('.').pop().toUpperCase())}</span>`
+                                : '<span class="text-[#fff3c4] shrink-0"><i class="fa-solid fa-align-left mr-1"></i>Texto</span>'}
                         </div>
                     </div>
                 `;
             }).join('');
 
-            seleccionarProyectoParaVisor(proyectoSeleccionadoId);
+            if (!proyectoSeleccionadoId || !filtrados.some(p => p.id_proyecto === proyectoSeleccionadoId)) {
+                seleccionarDocumentoEnVisor(filtrados[0].id_proyecto);
+            }
         }
 
-        function limpiarVisor() {
+        function mostrarMensajeVacioEnVisor() {
+            document.getElementById('visor-badge').innerText = 'DOCUMENTO';
+            document.getElementById('visor-visibilidad-badge').classList.add('hidden');
+            document.getElementById('visor-comision').innerText = '';
             document.getElementById('visor-titulo').innerText = 'Sin documentos en esta vista';
             document.getElementById('visor-autor').innerText = '--';
             document.getElementById('visor-acciones').innerHTML = '';
-            const visBadge = document.getElementById('visor-visibilidad-badge');
-            if (visBadge) visBadge.classList.add('hidden');
             document.getElementById('visor-contenido').innerHTML = `
-                <div class="text-center text-slate-400 my-auto py-20">
+                <div class="text-center text-slate-500 my-auto py-20">
                     <i class="fa-solid fa-folder-open text-5xl mb-3 text-slate-300"></i>
-                    <p class="font-bold text-slate-600">No hay documentos para mostrar.</p>
+                    <p class="font-bold">No hay documentos para mostrar en este filtro.</p>
                 </div>
             `;
         }
 
-        async function seleccionarProyectoParaVisor(id_proyecto) {
-            proyectoSeleccionadoId = id_proyecto;
-            const p = proyectosGlobal.find(item => item.id_proyecto === id_proyecto);
-            if (!p) return;
-
-            document.querySelectorAll('#lista-lateral-proyectos > div').forEach((card, index) => {
-                const filtrados = filtroComisionActual === 'TODOS' ? proyectosGlobal : proyectosGlobal.filter(x => x.comision === filtroComisionActual);
-                if (filtrados[index] && filtrados[index].id_proyecto === id_proyecto) {
-                    card.className = 'cursor-pointer p-3.5 md:p-4 rounded-2xl border-2 transition bg-[#12264d] border-[#f3cf7a] shadow-lg';
-                } else {
-                    card.className = 'cursor-pointer p-3.5 md:p-4 rounded-2xl border-2 transition bg-[#09152e]/95 border-white/15 hover:border-[#f3cf7a]/55';
+        async function alternarVisibilidadProyecto(id_proyecto, nuevoEstadoPublico) {
+            if (!esModoAdmin) return abrirPortalLogin();
+            try {
+                const res = await fetchAdmin(`/api/proyectos/${id_proyecto}/visibilidad`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ es_publico: nuevoEstadoPublico })
+                });
+                if (res.ok) {
+                    notificar(nuevoEstadoPublico ? '🌐 Documento ahora es PÚBLICO' : '🔒 Documento ahora es PRIVADO');
+                    await cargarProyectos(false);
+                    await seleccionarDocumentoEnVisor(id_proyecto);
                 }
-            });
+            } catch (err) {
+                alert('Error al cambiar visibilidad: ' + err.message);
+            }
+        }
 
-            const tipo = p.tipo_documento || 'Proyecto de Acuerdo';
-            const esPrivado = p.es_publico === false;
-            document.getElementById('visor-badge').innerText = `${tipo} • ${p.codigo_radicado}`;
-            document.getElementById('visor-comision').innerText = `Comisión ${p.comision} • ${p.estado}`;
-            document.getElementById('visor-titulo').innerText = p.titulo;
-            document.getElementById('visor-autor').innerText = `Autor / Ponente: ${p.autor}`;
+        async function seleccionarDocumentoEnVisor(id_proyecto) {
+            proyectoSeleccionadoId = id_proyecto;
+            renderizarProyectos();
+
+            const visorContenido = document.getElementById('visor-contenido');
+            visorContenido.innerHTML = `<div class="my-auto py-20 text-slate-600 font-bold"><i class="fa-solid fa-spinner fa-spin mr-2"></i> Cargando documento oficial...</div>`;
+
+            const headers = {};
+            if (adminToken) headers['x-admin-token'] = adminToken;
+            if (concejalToken) headers['x-concejal-token'] = concejalToken;
+
+            const res = await fetch(`/api/proyectos/${id_proyecto}`, { headers });
+            if (!res.ok) {
+                visorContenido.innerHTML = `<div class="my-auto py-20 text-rose-700 font-bold">No tiene permisos para ver este documento privado.</div>`;
+                return;
+            }
+            const doc = await res.json();
+
+            const tipoDoc = doc.tipo_documento || 'Proyecto de Acuerdo';
+            const esPrivado = doc.es_publico === false;
+            const visorBadge = document.getElementById('visor-badge');
+            visorBadge.innerText = `${tipoDoc} • ${doc.codigo_radicado}`;
+            visorBadge.className = tipoDoc === 'Proposición'
+                ? 'bg-[#f3cf7a] text-slate-950 text-[10px] md:text-[11px] uppercase px-2.5 py-0.5 rounded'
+                : 'bg-blue-600 text-white text-[10px] md:text-[11px] uppercase px-2.5 py-0.5 rounded';
 
             const visBadge = document.getElementById('visor-visibilidad-badge');
             if (visBadge) {
                 visBadge.classList.remove('hidden');
                 if (esPrivado) {
-                    visBadge.className = 'text-[10px] uppercase px-2.5 py-0.5 rounded bg-rose-500/30 text-rose-200 border border-rose-400';
-                    visBadge.innerHTML = '<i class="fa-solid fa-lock mr-1"></i> Privado (Concejales/Admin)';
+                    visBadge.className = 'bg-rose-500/25 text-rose-200 border border-rose-400/50 text-[10px] uppercase px-2.5 py-0.5 rounded';
+                    visBadge.innerHTML = '<i class="fa-solid fa-lock mr-1"></i> Privado (Solo Concejales / Admin)';
                 } else {
-                    visBadge.className = 'text-[10px] uppercase px-2.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200 border border-emerald-400';
+                    visBadge.className = 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 text-[10px] uppercase px-2.5 py-0.5 rounded';
                     visBadge.innerHTML = '<i class="fa-solid fa-globe mr-1"></i> Público';
                 }
             }
 
+            document.getElementById('visor-comision').innerText = `Comisión ${doc.comision}`;
+            document.getElementById('visor-titulo').innerText = doc.titulo;
+            document.getElementById('visor-autor').innerText = `Ponente / Autor: ${doc.autor}`;
+
             const accionesDiv = document.getElementById('visor-acciones');
-            let botonesAdmin = '';
-            if (esModoAdmin) {
-                const textoVisBtn = esPrivado ? 'Hacer Público' : 'Hacer Privado';
-                const iconoVisBtn = esPrivado ? 'fa-globe' : 'fa-lock';
-                const claseVisBtn = esPrivado
-                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                    : 'bg-amber-600 hover:bg-amber-500 text-slate-950';
-
-                botonesAdmin = `
-                    <button type="button" onclick="toggleVisibilidadProyecto(${p.id_proyecto}, ${esPrivado ? 'true' : 'false'})" class="${claseVisBtn} text-xs uppercase px-3 py-1.5 rounded-xl transition flex items-center gap-1" title="Cambiar visibilidad">
-                        <i class="fa-solid ${iconoVisBtn}"></i> ${textoVisBtn}
-                    </button>
-                    <button type="button" onclick="someterProyectoAVotacion(${p.id_proyecto})" class="btn-oro text-xs uppercase px-3 py-1.5 rounded-xl flex items-center gap-1" title="Abrir urna de votación para este documento">
-                        <i class="fa-solid fa-check-to-slot"></i> Votar
-                    </button>
-                    <select aria-label="Estado del documento" onchange="cambiarEstadoProyecto(${p.id_proyecto}, this.value)" class="border text-white text-xs rounded-xl px-2.5 py-1.5">
-                        <option value="Radicado" ${p.estado==='Radicado'?'selected':''}>Radicado</option>
-                        <option value="En Primer Debate" ${p.estado==='En Primer Debate'?'selected':''}>1er Debate</option>
-                        <option value="En Segundo Debate" ${p.estado==='En Segundo Debate'?'selected':''}>2do Debate</option>
-                        <option value="Aprobado" ${p.estado==='Aprobado'?'selected':''}>Aprobado</option>
-                        <option value="Archivado" ${p.estado==='Archivado'?'selected':''}>Archivado</option>
-                    </select>
-                    <button type="button" onclick="eliminarProyecto(${p.id_proyecto})" aria-label="Eliminar documento" class="bg-rose-600 hover:bg-rose-500 text-white text-xs px-2.5 py-1.5 rounded-xl transition" title="Eliminar">
-                        <i class="fa-solid fa-trash-can"></i>
-                    </button>
-                `;
-            }
-
-            accionesDiv.innerHTML = `
-                <button type="button" onclick="cambiarZoom(-2)" aria-label="Reducir tamaño de letra" class="bg-white/10 hover:bg-white/20 text-white text-xs px-2.5 py-1.5 rounded-xl border border-white/15" title="Reducir letra">A-</button>
-                <button type="button" onclick="cambiarZoom(2)" aria-label="Aumentar tamaño de letra" class="bg-white/10 hover:bg-white/20 text-white text-xs px-2.5 py-1.5 rounded-xl border border-white/15" title="Aumentar letra">A+</button>
-                <button type="button" onclick="togglePantallaCompletaVisor()" class="bg-white/10 hover:bg-white/20 text-white text-xs px-3 py-1.5 rounded-xl border border-white/15" title="Pantalla completa">
-                    <i class="fa-solid fa-expand mr-1"></i> Proyectar
+            const botonVotarProyecto = esModoAdmin ? `
+                <button type="button" onclick="someterProyectoAVotacion(${doc.id_proyecto})" class="btn-oro text-xs uppercase px-3 py-1.5 rounded-lg" title="Abrir votación nominal para este documento">
+                    <i class="fa-solid fa-check-to-slot mr-1"></i> Votar
                 </button>
-                ${botonesAdmin}
-            `;
-
-            const contenedorVisor = document.getElementById('visor-contenido');
-            if (p.tiene_archivo) {
-                contenedorVisor.innerHTML = `<div class="my-auto py-16 text-center text-slate-600"><i class="fa-solid fa-spinner fa-spin text-3xl mb-2"></i><p class="font-bold">Cargando documento...</p></div>`;
-                const headers = {};
-                if (esModoAdmin && adminToken) headers['x-admin-token'] = adminToken;
-                if (esModoConcejal && concejalToken) headers['x-concejal-token'] = concejalToken;
-
-                const resFull = await fetch(`/api/proyectos/${p.id_proyecto}`, { headers });
-                if (resFull.ok) {
-                    const pCompleto = await resFull.json();
-                    renderizarContenidoEnVisor(pCompleto);
-                }
-            } else {
-                renderizarContenidoEnVisor(p);
-            }
-        }
-
-        function renderizarContenidoEnVisor(p) {
-            const visor = document.getElementById('visor-contenido');
-            const tipo = p.tipo_documento || 'Proyecto de Acuerdo';
-
-            if (p.archivo_base64 && p.archivo_tipo === 'application/pdf') {
-                visor.innerHTML = `<iframe src="${escapeHTML(p.archivo_base64)}" class="w-full h-[78vh] rounded-xl shadow-lg border border-slate-300 bg-white"></iframe>`;
-                return;
-            }
-
-            if (p.archivo_base64 && p.archivo_tipo && p.archivo_tipo.startsWith('image/')) {
-                visor.innerHTML = `
-                    <div class="bg-white p-3 sm:p-4 rounded-xl shadow-lg max-w-4xl w-full text-center">
-                        <img src="${escapeHTML(p.archivo_base64)}" class="max-w-full mx-auto rounded-lg" alt="${escapeHTML(p.titulo)}">
-                        ${p.descripcion ? `<div class="mt-4 text-left border-t pt-4 doc-render font-serif text-slate-900" style="font-size:${zoomTexto}px">${escapeHTML(p.descripcion).replace(/\n/g, '<br>')}</div>` : ''}
-                    </div>
-                `;
-                return;
-            }
-
-            let cuerpoDocumento = '';
-            if (p.archivo_html) {
-                cuerpoDocumento = sanitizarHTMLDocumento(p.archivo_html);
-            } else if (p.descripcion && p.descripcion.trim()) {
-                cuerpoDocumento = escapeHTML(p.descripcion).replace(/\n/g, '<br>');
-            } else {
-                cuerpoDocumento = '<em class="text-slate-400">Este documento no contiene texto articulado adjunto.</em>';
-            }
-
-            const btnDescarga = p.archivo_base64 ? `
-                <div class="mt-6 pt-4 border-t border-slate-200 flex justify-end">
-                    <a href="${escapeHTML(p.archivo_base64)}" download="${escapeHTML(p.archivo_nombre || 'documento')}" class="bg-slate-900 hover:bg-slate-800 text-white text-xs uppercase px-4 py-2 rounded-xl">
-                        <i class="fa-solid fa-download mr-1.5"></i> Descargar Archivo Original (${escapeHTML(p.archivo_nombre)})
-                    </a>
-                </div>
             ` : '';
 
-            visor.innerHTML = `
-                <article id="hoja-documento" class="bg-white text-slate-900 w-full max-w-3xl p-5 sm:p-10 md:p-14 rounded-xl shadow-xl border border-slate-300 font-serif leading-relaxed" style="font-size: ${zoomTexto}px;">
-                    <div class="text-center border-b-2 border-slate-800 pb-4 mb-6">
-                        <p class="text-xs font-sans font-extrabold uppercase tracking-[0.2em] text-slate-500">Concejo Municipal de Ibagué • Secretaría General</p>
-                        <h2 class="text-lg sm:text-xl md:text-2xl font-black uppercase text-slate-900 mt-1">${escapeHTML(tipo)} N.° ${escapeHTML(p.codigo_radicado)}</h2>
-                        <p class="text-sm font-sans font-bold text-slate-700 mt-2">“${escapeHTML(p.titulo)}”</p>
-                        <p class="text-xs font-sans text-slate-500 mt-1">Comisión ${escapeHTML(p.comision)} • Autor/Ponente: ${escapeHTML(p.autor)}</p>
+            const botonVisibilidad = esModoAdmin ? `
+                <button type="button" onclick="alternarVisibilidadProyecto(${doc.id_proyecto}, ${esPrivado ? 'true' : 'false'})" class="bg-white/15 hover:bg-white/25 text-[#fff3c4] border border-[#f3cf7a]/40 text-xs px-3 py-1.5 rounded-lg transition" title="Cambiar entre Público y Privado">
+                    <i class="fa-solid ${esPrivado ? 'fa-globe' : 'fa-lock'} mr-1"></i> ${esPrivado ? 'Hacer Público' : 'Hacer Privado'}
+                </button>
+            ` : '';
+
+            const botonEliminar = esModoAdmin ? `
+                <button type="button" onclick="eliminarProyecto(${doc.id_proyecto})" class="bg-rose-700 hover:bg-rose-600 text-white text-xs px-3 py-1.5 rounded-lg transition" title="Eliminar documento">
+                    <i class="fa-solid fa-trash-can"></i>
+                </button>
+            ` : '';
+
+            if (doc.archivo_base64) {
+                const esPDF = doc.archivo_tipo === 'application/pdf' || (doc.archivo_nombre && doc.archivo_nombre.toLowerCase().endsWith('.pdf'));
+                const esImagen = doc.archivo_tipo && doc.archivo_tipo.startsWith('image/');
+
+                accionesDiv.innerHTML = `
+                    ${botonVotarProyecto}
+                    ${botonVisibilidad}
+                    <a href="${doc.archivo_base64}" download="${escapeHTML(doc.archivo_nombre || 'documento')}" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs px-3 py-1.5 rounded-lg transition">
+                        <i class="fa-solid fa-download mr-1"></i> Descargar
+                    </a>
+                    ${botonEliminar}
+                `;
+
+                if (esPDF) {
+                    visorContenido.innerHTML = `
+                        <iframe src="${doc.archivo_base64}" title="Visor PDF" class="w-full h-[78vh] rounded-xl shadow-lg border border-slate-300 bg-white"></iframe>
+                    `;
+                } else if (esImagen) {
+                    visorContenido.innerHTML = `
+                        <div class="bg-white p-3 rounded-xl shadow-xl max-w-4xl w-full flex flex-col items-center">
+                            <img src="${doc.archivo_base64}" alt="${escapeHTML(doc.titulo)}" class="max-h-[75vh] w-auto rounded-lg object-contain">
+                            ${doc.descripcion ? `<div class="mt-4 w-full border-t pt-3 text-slate-800 text-sm whitespace-pre-wrap">${escapeHTML(doc.descripcion)}</div>` : ''}
+                        </div>
+                    `;
+                } else {
+                    const htmlSeguro = doc.archivo_html
+                        ? sanitizarHTMLDocumento(doc.archivo_html)
+                        : `<div class="whitespace-pre-wrap">${escapeHTML(doc.descripcion || 'Sin contenido extraído.')}</div>`;
+
+                    visorContenido.innerHTML = `
+                        <div id="hoja-documento" class="bg-white text-slate-900 w-full max-w-4xl p-6 md:p-12 rounded-xl shadow-xl border border-slate-300 doc-render leading-relaxed" style="font-size: ${zoomTexto}px;">
+                            <div class="border-b-2 border-slate-900 pb-4 mb-6 text-center">
+                                <p class="text-xs font-extrabold uppercase tracking-widest text-slate-500">Concejo Municipal de Ibagué • Comisión ${escapeHTML(doc.comision)}</p>
+                                <h2 class="text-xl md:text-2xl font-black uppercase text-slate-900 mt-1">${escapeHTML(doc.titulo)}</h2>
+                                <p class="text-xs font-bold text-slate-600 mt-1">${escapeHTML(tipoDoc)} N.° ${escapeHTML(doc.codigo_radicado)} | Ponente: ${escapeHTML(doc.autor)}</p>
+                            </div>
+                            ${htmlSeguro}
+                        </div>
+                    `;
+                }
+            } else {
+                accionesDiv.innerHTML = `
+                    ${botonVotarProyecto}
+                    ${botonVisibilidad}
+                    <button type="button" onclick="cambiarZoomTexto(-2)" aria-label="Reducir tamaño de texto" class="bg-white/15 hover:bg-white/25 text-white text-xs px-2.5 py-1.5 rounded-lg" title="Reducir letra">A-</button>
+                    <button type="button" onclick="cambiarZoomTexto(2)" aria-label="Aumentar tamaño de texto" class="bg-white/15 hover:bg-white/25 text-white text-xs px-2.5 py-1.5 rounded-lg" title="Aumentar letra">A+</button>
+                    ${botonEliminar}
+                `;
+
+                const textoLimpio = doc.descripcion ? escapeHTML(doc.descripcion) : '<em class="text-slate-400">Sin contenido redactado.</em>';
+
+                visorContenido.innerHTML = `
+                    <div id="hoja-documento" class="bg-white text-slate-900 w-full max-w-4xl p-6 md:p-12 rounded-xl shadow-xl border border-slate-300 leading-relaxed" style="font-size: ${zoomTexto}px;">
+                        <div class="border-b-2 border-slate-900 pb-4 mb-6 text-center">
+                            <p class="text-xs font-extrabold uppercase tracking-widest text-slate-500">Concejo Municipal de Ibagué • Comisión ${escapeHTML(doc.comision)}</p>
+                            <h2 class="text-xl md:text-2xl font-black uppercase text-slate-900 mt-1">${escapeHTML(doc.titulo)}</h2>
+                            <p class="text-xs font-bold text-slate-600 mt-1">${escapeHTML(tipoDoc)} N.° ${escapeHTML(doc.codigo_radicado)} | Ponente: ${escapeHTML(doc.autor)}</p>
+                        </div>
+                        <div class="whitespace-pre-wrap text-justify font-serif text-slate-800">${textoLimpio}</div>
                     </div>
-                    <div class="doc-render text-justify">
-                        ${cuerpoDocumento}
-                    </div>
-                    ${btnDescarga}
-                </article>
-            `;
+                `;
+            }
         }
 
-        function cambiarZoom(delta) {
-            zoomTexto = Math.min(32, Math.max(12, zoomTexto + delta));
+        function cambiarZoomTexto(delta) {
+            zoomTexto = Math.min(30, Math.max(13, zoomTexto + delta));
             const hoja = document.getElementById('hoja-documento');
             if (hoja) hoja.style.fontSize = `${zoomTexto}px`;
         }
 
-        function togglePantallaCompletaVisor() {
-            const elem = document.getElementById('visor-directo-container');
-            if (!document.fullscreenElement) {
-                elem.requestFullscreen().catch(err => alert('No se pudo activar pantalla completa: ' + err.message));
-            } else {
-                document.exitFullscreen();
-            }
-        }
-
-        async function cambiarEstadoProyecto(id_proyecto, estado) {
-            const res = await fetchAdmin(`/api/proyectos/${id_proyecto}/estado`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ estado })
+        async function leerArchivoComoBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = reject;
+                reader.readAsDataURL(file);
             });
-            if (res.ok) {
-                notificar('🔄 Estado actualizado');
+        }
+
+        async function convertirWordAHTML(file) {
+            const arrayBuffer = await file.arrayBuffer();
+            const resultado = await mammoth.convertToHtml({ arrayBuffer });
+            return resultado.value;
+        }
+
+        async function crearProyecto() {
+            const tipo_documento = document.getElementById('proy-tipo').value;
+            const codigo_radicado = document.getElementById('proy-codigo').value.trim();
+            const titulo = document.getElementById('proy-titulo').value;
+            const id_comision = document.getElementById('proy-comision').value || null;
+            const id_integrante_autor = document.getElementById('proy-autor').value || null;
+            const descripcion = document.getElementById('proy-descripcion').value;
+            const es_publico = document.getElementById('proy-visibilidad').value === 'true';
+            const fileInput = document.getElementById('proy-archivo');
+            const btn = document.getElementById('btn-crear-proyecto');
+
+            if (!titulo.trim()) return alert('El Epígrafe o Título oficial es obligatorio.');
+
+            let archivo_nombre = null;
+            let archivo_tipo = null;
+            let archivo_base64 = null;
+            let archivo_html = null;
+
+            if (fileInput.files && fileInput.files[0]) {
+                const file = fileInput.files[0];
+                archivo_nombre = file.name;
+                archivo_tipo = file.type;
+                archivo_base64 = await leerArchivoComoBase64(file);
+
+                if (file.name.toLowerCase().endsWith('.docx')) {
+                    try {
+                        archivo_html = await convertirWordAHTML(file);
+                    } catch (e) {}
+                } else if (file.name.toLowerCase().endsWith('.txt')) {
+                    const textoPlano = await file.text();
+                    archivo_html = `<pre class="whitespace-pre-wrap font-sans">${escapeHTML(textoPlano)}</pre>`;
+                }
+            }
+
+            if (btn) btn.disabled = true;
+
+            try {
+                const res = await fetchAdmin('/api/proyectos', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        tipo_documento,
+                        codigo_radicado,
+                        titulo,
+                        descripcion,
+                        id_comision,
+                        id_integrante_autor,
+                        es_publico,
+                        archivo_nombre,
+                        archivo_tipo,
+                        archivo_base64,
+                        archivo_html
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    return alert('Error al radicar documento: ' + (data.error || 'Desconocido'));
+                }
+
+                document.getElementById('proy-codigo').value = '';
+                document.getElementById('proy-titulo').value = '';
+                document.getElementById('proy-descripcion').value = '';
+                fileInput.value = '';
+                document.getElementById('panel-form-proyecto').classList.add('hidden');
+                notificar(`✅ ${tipo_documento} radicado como ${data.codigo_radicado}`);
                 await cargarProyectos(false);
+                if (data.id_proyecto) await seleccionarDocumentoEnVisor(data.id_proyecto);
+            } catch (err) {
+                alert('Error de red al guardar documento: ' + err.message);
+            } finally {
+                if (btn) btn.disabled = false;
             }
         }
 
-        async function eliminarProyecto(id_proyecto) {
-            if (!confirm('¿Confirma eliminar este documento del recinto?')) return;
-            const res = await fetchAdmin(`/api/proyectos/${id_proyecto}`, { method: 'DELETE' });
+        async function eliminarProyecto(id) {
+            if (!confirm('¿Confirma eliminar este documento oficial?')) return;
+            const res = await fetchAdmin(`/api/proyectos/${id}`, { method: 'DELETE' });
             if (res.ok) {
-                proyectoSeleccionadoId = null;
+                if (proyectoSeleccionadoId === id) proyectoSeleccionadoId = null;
                 notificar('🗑️ Documento eliminado');
                 await cargarProyectos(false);
             }
@@ -4852,15 +4842,116 @@
             const contenedor = document.getElementById('contenido-documento-iniciativas');
             modal.classList.remove('hidden');
             modal.classList.add('flex');
-
-            contenedor.innerHTML = `<div class="text-center py-20 text-slate-600"><i class="fa-solid fa-spinner fa-spin text-3xl mb-3"></i><p class="font-bold">Compilando documento oficial y resultados de votación...</p></div>`;
+            contenedor.innerHTML = `<div class="text-center py-16 text-slate-600 font-sans font-bold"><i class="fa-solid fa-spinner fa-spin mr-2"></i> Compilando balance oficial de votaciones e iniciativas aprobadas...</div>`;
 
             try {
+                let datos = [];
                 const res = await fetch('/api/reporte/iniciativas-aprobadas');
-                const data = await res.json();
-                renderizarDocumentoIniciativas(data);
+                if (res.ok) {
+                    datos = await res.json();
+                } else {
+                    const aprobados = proyectosGlobal.filter(p => p.resultado_votacion === 'ACEPTADA' || p.estado === 'Aprobado');
+                    datos = aprobados.map(p => ({
+                        tipo_documento: p.tipo_documento,
+                        codigo_radicado: p.codigo_radicado,
+                        titulo: p.titulo,
+                        comision: p.comision,
+                        autor_proyecto: p.autor,
+                        votos_si: null,
+                        votos_no: null,
+                        votos_abstencion: null
+                    }));
+                }
+
+                const fechaHoy = new Date().toLocaleDateString('es-CO', {
+                    weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+                });
+
+                const rankingAutores = {};
+                datos.forEach(item => {
+                    const autor = item.autor_proyecto || 'Mesa Directiva / Bancada';
+                    rankingAutores[autor] = (rankingAutores[autor] || 0) + 1;
+                });
+                const listaRanking = Object.entries(rankingAutores).sort((a, b) => b[1] - a[1]);
+
+                const filasHtml = datos.length === 0
+                    ? `<tr><td colspan="5" style="border:1px solid #cbd5e1; padding:16px; text-align:center; color:#64748b;">Aún no se registran proposiciones o proyectos de acuerdo con votación afirmativa aprobada en el sistema.</td></tr>`
+                    : datos.map((item, idx) => `
+                        <tr>
+                            <td style="border:1px solid #94a3b8; padding:8px; text-align:center; font-weight:bold;">${idx + 1}</td>
+                            <td style="border:1px solid #94a3b8; padding:8px;">
+                                <strong>${escapeHTML(item.tipo_documento || 'Proyecto de Acuerdo')}</strong><br>
+                                <span style="font-size:12px; color:#334155;">Radicado: ${escapeHTML(item.codigo_radicado)} • Comisión ${escapeHTML(item.comision)}</span>
+                            </td>
+                            <td style="border:1px solid #94a3b8; padding:8px;">${escapeHTML(item.titulo)}</td>
+                            <td style="border:1px solid #94a3b8; padding:8px; font-weight:bold;">${escapeHTML(item.autor_proyecto)}</td>
+                            <td style="border:1px solid #94a3b8; padding:8px; text-align:center;">
+                                ${item.votos_si !== null && item.votos_si !== undefined
+                                    ? `<span style="color:#065f46; font-weight:bold;">${item.votos_si} SÍ</span> / <span style="color:#9f1239;">${item.votos_no} NO</span> / <span style="color:#92400e;">${item.votos_abstencion} Abst.</span>`
+                                    : `<span style="color:#065f46; font-weight:bold;">APROBADA</span>`
+                                }
+                            </td>
+                        </tr>
+                    `).join('');
+
+                const rankingHtml = listaRanking.length === 0
+                    ? '<p style="color:#64748b; font-size:13px;">Sin autores con iniciativas aprobadas registradas todavía.</p>'
+                    : `<ol style="margin-left:20px; font-size:14px;">
+                        ${listaRanking.map(([autor, cant]) => `
+                            <li style="margin-bottom:6px;">
+                                <strong>${escapeHTML(autor)}</strong>: <span style="color:#065f46; font-weight:bold;">${cant} ${cant === 1 ? 'iniciativa aprobada' : 'iniciativas aprobadas'}</span>
+                            </li>
+                        `).join('')}
+                       </ol>`;
+
+                contenedor.innerHTML = `
+                    <div style="text-align:center; border-bottom:3px double #0f172a; padding-bottom:16px; margin-bottom:20px;">
+                        <p style="font-size:11px; letter-spacing:2px; text-transform:uppercase; color:#475569; margin:0;">República de Colombia • Municipio de Ibagué</p>
+                        <h1 style="font-size:20px; font-weight:900; text-transform:uppercase; margin:4px 0; color:#0f172a;">CONCEJO MUNICIPAL DE IBAGUÉ</h1>
+                        <p style="font-size:12px; font-weight:bold; color:#8f681e; margin:0;">Fundación Creer y Merecer • Modelo Concejo Municipal</p>
+                        <h2 style="font-size:16px; font-weight:800; text-transform:uppercase; margin-top:12px; color:#1e293b;">ACTA OFICIAL DE PROPOSICIONES Y PROYECTOS APROBADOS</h2>
+                        <p style="font-size:12px; color:#475569; margin-top:4px;">Fecha de expedición: ${escapeHTML(fechaHoy)}</p>
+                    </div>
+
+                    <p style="font-size:14px; text-align:justify; margin-bottom:16px;">
+                        La Secretaría General del Modelo Concejo Municipal de Ibagué certifica que, surtido el trámite reglamentario de deliberación y votación nominal electrónica en urna, las siguientes proposiciones y proyectos de acuerdo obtuvieron votación mayoritaria afirmativa (<strong>APROBADAS</strong>), dejando constancia de sus respectivos Honorables Concejales autores o ponentes:
+                    </p>
+
+                    <table style="width:100%; border-collapse:collapse; font-size:13px; margin-bottom:24px;">
+                        <thead>
+                            <tr style="background-color:#0f172a; color:#ffffff;">
+                                <th style="border:1px solid #0f172a; padding:8px; width:40px;">N.°</th>
+                                <th style="border:1px solid #0f172a; padding:8px; width:170px;">Acto y Radicado</th>
+                                <th style="border:1px solid #0f172a; padding:8px;">Epígrafe / Asunto Aprobado</th>
+                                <th style="border:1px solid #0f172a; padding:8px; width:175px;">Autor / Ponente</th>
+                                <th style="border:1px solid #0f172a; padding:8px; width:145px;">Resultado Urna</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${filasHtml}
+                        </tbody>
+                    </table>
+
+                    <div style="background-color:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #cfa349; padding:14px 18px; margin-bottom:28px;">
+                        <h3 style="font-size:14px; font-weight:800; text-transform:uppercase; margin:0 0 8px 0; color:#0f172a;">
+                            Cuadro de Honor • Concejales con Iniciativas Aprobadas
+                        </h3>
+                        ${rankingHtml}
+                    </div>
+
+                    <div style="margin-top:40px; display:flex; justify-content:space-between; gap:24px; font-size:12px; text-align:center;">
+                        <div style="flex:1; border-top:1px solid #0f172a; padding-top:8px;">
+                            <strong>PRESIDENCIA DEL CONCEJO</strong><br>
+                            <span style="color:#475569;">Mesa Directiva • Modelo Concejo</span>
+                        </div>
+                        <div style="flex:1; border-top:1px solid #0f172a; padding-top:8px;">
+                            <strong>SECRETARÍA GENERAL</strong><br>
+                            <span style="color:#475569;">Certificación y Registro Nominal</span>
+                        </div>
+                    </div>
+                `;
             } catch (err) {
-                contenedor.innerHTML = `<p class="text-rose-600 font-bold text-center py-10">Error al generar el documento: ${escapeHTML(err.message)}</p>`;
+                contenedor.innerHTML = `<div class="text-center py-12 text-rose-700 font-sans font-bold">Error al generar el resumen oficial: ${escapeHTML(err.message)}</div>`;
             }
         }
 
@@ -4870,160 +4961,48 @@
             modal.classList.remove('flex');
         }
 
-        function renderizarDocumentoIniciativas(data) {
-            const contenedor = document.getElementById('contenido-documento-iniciativas');
-            const fechaHoy = new Date().toLocaleDateString('es-CO', {
-                weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
-            });
-
-            const listaFinal = Array.isArray(data.aprobadas) && data.aprobadas.length > 0
-                ? data.aprobadas
-                : (data.todas || []);
-
-            const subtituloSeccion = (data.aprobadas && data.aprobadas.length > 0)
-                ? `INICIATIVAS Y PROPOSICIONES APROBADAS (${data.aprobadas.length})`
-                : `RELACIÓN GENERAL DE INICIATIVAS RADICADAS (${listaFinal.length})`;
-
-            let tarjetasHtml = '';
-            if (listaFinal.length === 0) {
-                tarjetasHtml = `<p class="text-center text-slate-500 italic py-8">Aún no se registran proposiciones o proyectos radicados en el sistema.</p>`;
-            } else {
-                tarjetasHtml = listaFinal.map((item, idx) => {
-                    const votInfo = item.votacion
-                        ? `Resultado en Urna: <strong>${item.votacion.votos_si} SÍ</strong>, <strong>${item.votacion.votos_no} NO</strong>, <strong>${item.votacion.votos_abs} Abstenciones</strong> (Ronda ${item.votacion.ronda_numero || 1} • ${escapeHTML(item.votacion.resultado_final || 'Aprobada')}).`
-                        : `Estado Administrativo: <strong>${escapeHTML(item.estado)}</strong>.`;
-
-                    return `
-                        <div style="border: 1px solid #94a3b8; border-left: 5px solid #b45309; padding: 14px 18px; margin-bottom: 16px; background-color: #f8fafc;">
-                            <div style="font-family: Arial, sans-serif; font-size: 11px; text-transform: uppercase; color: #475569; margin-bottom: 4px;">
-                                <strong>#${idx + 1} • ${escapeHTML(item.tipo_documento)} N.° ${escapeHTML(item.codigo_radicado)}</strong> • Comisión ${escapeHTML(item.comision)}
-                            </div>
-                            <h4 style="font-size: 15px; font-weight: bold; color: #0f172a; margin: 0 0 6px 0;">
-                                “${escapeHTML(item.titulo)}”
-                            </h4>
-                            <p style="font-family: Arial, sans-serif; font-size: 12px; color: #1e293b; margin: 0 0 6px 0;">
-                                <strong>Autor / Ponente:</strong> ${escapeHTML(item.autor)}
-                            </p>
-                            <p style="font-family: Arial, sans-serif; font-size: 11px; color: #065f46; margin: 0 0 8px 0;">
-                                ${votInfo}
-                            </p>
-                            <div style="font-size: 13px; color: #334155; text-align: justify; border-top: 1px dashed #cbd5e1; padding-top: 8px;">
-                                ${item.descripcion ? escapeHTML(item.descripcion).replace(/\n/g, '<br>') : '<em>Texto contenido en el expediente radicado en Secretaría General.</em>'}
-                            </div>
-                        </div>
-                    `;
-                }).join('');
-            }
-
-            let cuadroHonorHtml = '';
-            if (data.cuadro_honor && data.cuadro_honor.length > 0) {
-                cuadroHonorHtml = `
-                    <div style="margin-top: 28px; page-break-inside: avoid;">
-                        <h3 style="font-family: Arial, sans-serif; font-size: 13px; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; color: #0f172a; border-bottom: 2px solid #0f172a; padding-bottom: 4px; margin-bottom: 12px;">
-                            CUADRO DE HONOR • CONCEJALES AUTORES DE INICIATIVAS APROBADAS
-                        </h3>
-                        <table style="width: 100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 12px;">
-                            <thead>
-                                <tr style="background-color: #0f172a; color: #ffffff;">
-                                    <th style="border: 1px solid #cbd5e1; padding: 8px; text-align: left;">Puesto</th>
-                                    <th style="border: 1px solid #cbd5e1; padding: 8px; text-align: left;">Honorable Concejal</th>
-                                    <th style="border: 1px solid #cbd5e1; padding: 8px; text-align: center;">Iniciativas Aprobadas</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${data.cuadro_honor.map((c, i) => `
-                                    <tr>
-                                        <td style="border: 1px solid #cbd5e1; padding: 7px; font-weight: bold;">${i + 1}°</td>
-                                        <td style="border: 1px solid #cbd5e1; padding: 7px;">${escapeHTML(c.autor)}</td>
-                                        <td style="border: 1px solid #cbd5e1; padding: 7px; text-align: center; font-weight: bold;">${c.total_aprobadas}</td>
-                                    </tr>
-                                `).join('')}
-                            </tbody>
-                        </table>
-                    </div>
-                `;
-            }
-
-            contenedor.innerHTML = `
-                <div id="acta-imprimible-word">
-                    <div style="text-align: center; border-bottom: 3px double #0f172a; padding-bottom: 14px; margin-bottom: 20px;">
-                        <p style="font-family: Arial, sans-serif; font-size: 11px; font-weight: bold; letter-spacing: 2px; text-transform: uppercase; color: #475569; margin: 0;">
-                            REPÚBLICA DE COLOMBIA • MUNICIPIO DE IBAGUÉ
-                        </p>
-                        <h1 style="font-size: 20px; font-weight: bold; text-transform: uppercase; color: #0f172a; margin: 4px 0;">
-                            CONCEJO MUNICIPAL DE IBAGUÉ
-                        </h1>
-                        <p style="font-family: Arial, sans-serif; font-size: 12px; font-weight: bold; color: #92400e; margin: 0;">
-                            Fundación Creer y Merecer • Secretaría General
-                        </p>
-                        <p style="font-family: Arial, sans-serif; font-size: 11px; color: #64748b; margin-top: 6px;">
-                            Fecha de expedición: ${escapeHTML(fechaHoy)}
-                        </p>
-                    </div>
-
-                    <p style="font-size: 13px; text-align: justify; margin-bottom: 18px;">
-                        La Secretaría General del Concejo Municipal de Ibagué certifica y compila en el presente documento oficial el balance de las proposiciones, proyectos de acuerdo e iniciativas parlamentarias tramitadas y aprobadas en sesión, dejando constancia de los Honorables Concejales autores y ponentes de cada iniciativa.
-                    </p>
-
-                    <h3 style="font-family: Arial, sans-serif; font-size: 13px; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; color: #0f172a; border-bottom: 2px solid #0f172a; padding-bottom: 4px; margin-bottom: 14px;">
-                        ${subtituloSeccion}
-                    </h3>
-
-                    ${tarjetasHtml}
-                    ${cuadroHonorHtml}
-
-                    <div style="margin-top: 44px; padding-top: 16px; border-top: 1px solid #94a3b8; display: flex; justify-content: space-between; font-family: Arial, sans-serif; font-size: 11px; color: #334155;">
-                        <div>
-                            <p style="margin: 0; font-weight: bold;">PRESIDENCIA DEL CONCEJO</p>
-                            <p style="margin: 2px 0 0 0;">Concejo Municipal de Ibagué</p>
-                        </div>
-                        <div style="text-align: right;">
-                            <p style="margin: 0; font-weight: bold;">SECRETARÍA GENERAL</p>
-                            <p style="margin: 2px 0 0 0;">Certificación Oficial de Sesión</p>
-                        </div>
-                    </div>
-                </div>
-            `;
-        }
-
         function descargarWordIniciativas() {
-            const contenido = document.getElementById('acta-imprimible-word');
-            if (!contenido) return;
+            const contenido = document.getElementById('contenido-documento-iniciativas').innerHTML;
             const htmlCompleto = `
                 <html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
                 <head><meta charset='utf-8'><title>Acta de Iniciativas Aprobadas</title></head>
-                <body style="font-family: 'Times New Roman', serif; padding: 24px;">
-                    ${contenido.innerHTML}
-                </body>
+                <body style="font-family: 'Times New Roman', serif; padding: 24px;">${contenido}</body>
                 </html>
             `;
             const blob = new Blob(['\ufeff', htmlCompleto], { type: 'application/msword' });
             const url = URL.createObjectURL(blob);
-            const enlace = document.createElement('a');
-            enlace.href = url;
-            enlace.download = `Acta_Iniciativas_Concejo_Ibague_${new Date().toISOString().slice(0, 10)}.doc`;
-            document.body.appendChild(enlace);
-            enlace.click();
-            document.body.removeChild(enlace);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `Acta_Iniciativas_Aprobadas_Concejo_Ibague.doc`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
             URL.revokeObjectURL(url);
             notificar('📄 Documento Word (.doc) descargado');
         }
 
         function imprimirActaIniciativas() {
-            const contenido = document.getElementById('acta-imprimible-word');
-            if (!contenido) return;
+            const contenido = document.getElementById('contenido-documento-iniciativas').innerHTML;
             const ventana = window.open('', '_blank', 'width=900,height=700');
+            if (!ventana) return alert('Permita las ventanas emergentes para imprimir o guardar en PDF.');
             ventana.document.write(`
-                <html>
-                <head><title>Acta Oficial - Concejo Municipal de Ibagué</title></head>
-                <body style="font-family: 'Times New Roman', serif; padding: 32px; color: #0f172a;">
-                    ${contenido.innerHTML}
-                </body>
+                <!DOCTYPE html>
+                <html lang="es">
+                <head>
+                    <meta charset="UTF-8">
+                    <title>Acta Oficial de Iniciativas Aprobadas</title>
+                    <style>
+                        body { font-family: Georgia, 'Times New Roman', serif; padding: 30px; color: #0f172a; }
+                        table { width: 100%; border-collapse: collapse; }
+                        th, td { border: 1px solid #94a3b8; padding: 8px; }
+                    </style>
+                </head>
+                <body>${contenido}</body>
                 </html>
             `);
             ventana.document.close();
             ventana.focus();
-            setTimeout(() => { ventana.print(); }, 300);
+            setTimeout(() => { ventana.print(); }, 350);
         }
 
         // =====================================================================
@@ -5046,39 +5025,55 @@
 
             input.value = '';
             mensajes.innerHTML += `
-                <div class="bg-[#f3cf7a] text-slate-950 p-2.5 rounded-xl ml-6 font-medium">
+                <div class="bg-[#f3cf7a] text-slate-950 font-semibold p-2.5 rounded-xl ml-6 text-right">
                     ${escapeHTML(pregunta)}
                 </div>
             `;
             const idCargando = `ia-load-${Date.now()}`;
             mensajes.innerHTML += `
-                <div id="${idCargando}" class="bg-[#102247] text-slate-300 p-2.5 rounded-xl border border-[#f3cf7a]/25 mr-6">
+                <div id="${idCargando}" class="bg-[#102247] text-slate-300 p-2.5 rounded-xl mr-6 border border-[#f3cf7a]/25">
                     <i class="fa-solid fa-spinner fa-spin mr-1 text-[#f3cf7a]"></i> Consultando reglamento...
                 </div>
             `;
             mensajes.scrollTop = mensajes.scrollHeight;
-            btn.disabled = true;
+            if (btn) btn.disabled = true;
+
+            const rolParaIA = esModoAdmin
+                ? `Administrador (${usuarioActual?.cargo_admin || 'Mesa Directiva'})`
+                : esModoConcejal
+                    ? `Honorable Concejal (${usuarioActual?.nombre_completo || 'Curul'})`
+                    : 'Observador Público';
 
             try {
                 const res = await fetch('/api/ia/asistente', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ pregunta })
+                    body: JSON.stringify({
+                        pregunta,
+                        rol: rolParaIA,
+                        historial: historialChatIA.slice(-6)
+                    })
                 });
                 const data = await res.json();
-                const loadEl = document.getElementById(idCargando);
-                if (loadEl) {
-                    if (res.ok) {
-                        loadEl.innerHTML = escapeHTML(data.respuesta).replace(/\n/g, '<br>');
-                    } else {
-                        loadEl.innerHTML = `<span class="text-rose-300">${escapeHTML(data.error || 'No se pudo obtener respuesta.')}</span>`;
-                    }
+                const elCargando = document.getElementById(idCargando);
+                const respuestaTexto = res.ok && data.respuesta
+                    ? data.respuesta
+                    : (data.error || 'No se pudo obtener respuesta en este momento.');
+
+                if (elCargando) {
+                    elCargando.innerHTML = formatearMarkdownIA(respuestaTexto);
+                }
+                if (res.ok && data.respuesta) {
+                    historialChatIA.push({ role: 'user', text: pregunta });
+                    historialChatIA.push({ role: 'model', text: data.respuesta });
                 }
             } catch (err) {
-                const loadEl = document.getElementById(idCargando);
-                if (loadEl) loadEl.innerHTML = `<span class="text-rose-300">Error de conexión con el asistente.</span>`;
+                const elCargando = document.getElementById(idCargando);
+                if (elCargando) {
+                    elCargando.innerText = 'Error de conexión con el asistente.';
+                }
             } finally {
-                btn.disabled = false;
+                if (btn) btn.disabled = false;
                 mensajes.scrollTop = mensajes.scrollHeight;
             }
         }

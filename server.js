@@ -2,6 +2,7 @@ const express = require('express');
 const { Pool } = require('pg');
 const cors = require('cors');
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 
 let GoogleGenAI = null;
@@ -89,7 +90,7 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.3 
     }
 
     const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        `[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$){encodeURIComponent(apiKey)}`,
         {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -328,6 +329,7 @@ async function inicializarBaseDatos() {
                 archivo_nombre VARCHAR(255),
                 archivo_tipo VARCHAR(120),
                 archivo_contenido TEXT,
+                archivo_html TEXT,
                 fecha_radicacion TIMESTAMP DEFAULT NOW()
             );
 
@@ -432,6 +434,7 @@ async function inicializarBaseDatos() {
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_nombre VARCHAR(255)`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_tipo VARCHAR(120)`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_contenido TEXT`,
+            `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_html TEXT`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(80) DEFAULT 'Proposición'`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS autor VARCHAR(180) DEFAULT 'Mesa Directiva'`,
             `DELETE FROM proyectos a
@@ -1519,13 +1522,20 @@ app.get('/api/proyectos', async (req, res) => {
                    p.visible_publico AS es_publico,
                    p.archivo_nombre,
                    p.archivo_tipo,
-                   (p.archivo_contenido IS NOT NULL) AS tiene_adjunto,
-                   p.archivo_contenido,
-                   p.archivo_contenido AS archivo_base64,
+                   (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
+                   (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_archivo,
+                   uv.resultado_final AS resultado_votacion,
                    p.fecha_radicacion
             FROM proyectos p
             LEFT JOIN integrantes i ON p.id_autor = i.id_integrante
             LEFT JOIN comisiones c ON p.id_comision_asignada = c.id_comision
+            LEFT JOIN LATERAL (
+                SELECT resultado_final
+                FROM votaciones
+                WHERE id_proyecto = p.id_proyecto AND estado = 'Cerrada'
+                ORDER BY id_votacion DESC
+                LIMIT 1
+            ) uv ON TRUE
             ${puedeVerPrivados ? '' : 'WHERE p.visible_publico = TRUE'}
             ORDER BY p.id_proyecto ASC
         `;
@@ -1552,9 +1562,11 @@ app.get('/api/proyectos/:id', async (req, res) => {
                    p.visible_publico AS es_publico,
                    p.archivo_nombre,
                    p.archivo_tipo,
-                   (p.archivo_contenido IS NOT NULL) AS tiene_adjunto,
+                   (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
+                   (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_archivo,
                    p.archivo_contenido,
                    p.archivo_contenido AS archivo_base64,
+                   p.archivo_html,
                    p.fecha_radicacion
             FROM proyectos p
             LEFT JOIN integrantes i ON p.id_autor = i.id_integrante
@@ -1596,7 +1608,8 @@ async function radicarProposicionAdminHandler(req, res) {
             archivo_nombre,
             archivo_tipo,
             archivo_contenido,
-            archivo_base64
+            archivo_base64,
+            archivo_html
         } = req.body;
 
         if (!titulo || !titulo.trim()) {
@@ -1621,9 +1634,9 @@ async function radicarProposicionAdminHandler(req, res) {
             INSERT INTO proyectos (
                 codigo_radicado, titulo, descripcion, autor, id_autor,
                 id_comision_asignada, tipo_documento, estado, visible_publico,
-                archivo_nombre, archivo_tipo, archivo_contenido
+                archivo_nombre, archivo_tipo, archivo_contenido, archivo_html
             )
-            VALUES ($1, $2, $3, $4, $5, $6, 'Proposición', 'Radicado', $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, 'Proposición', 'Radicado', $7, $8, $9, $10, $11)
             RETURNING *
         `, [
             codigoInterno,
@@ -1635,7 +1648,8 @@ async function radicarProposicionAdminHandler(req, res) {
             esPublico,
             archivo_nombre || null,
             archivo_tipo || null,
-            contenidoArchivo
+            contenidoArchivo,
+            archivo_html || null
         ]);
 
         res.status(201).json({
@@ -1668,7 +1682,8 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             archivo_nombre,
             archivo_tipo,
             archivo_contenido,
-            archivo_base64
+            archivo_base64,
+            archivo_html
         } = req.body;
 
         if (!titulo || !titulo.trim()) {
@@ -1697,9 +1712,9 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             INSERT INTO proyectos (
                 codigo_radicado, titulo, descripcion, autor, id_autor,
                 id_comision_asignada, tipo_documento, estado, visible_publico,
-                archivo_nombre, archivo_tipo, archivo_contenido
+                archivo_nombre, archivo_tipo, archivo_contenido, archivo_html
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Radicado', $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Radicado', $8, $9, $10, $11, $12)
             RETURNING *
         `, [
             codigoFinal,
@@ -1712,7 +1727,8 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             esPublico,
             archivo_nombre || null,
             archivo_tipo || null,
-            contenidoArchivo
+            contenidoArchivo,
+            archivo_html || null
         ]);
 
         res.status(201).json(inserted.rows[0]);
@@ -1749,6 +1765,81 @@ app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
         await pool.query('DELETE FROM proyectos WHERE id_proyecto = $1', [req.params.id]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// =====================================================================
+// 6A. REPORTE Y ACTA OFICIAL DE INICIATIVAS APROBADAS
+// =====================================================================
+app.get('/api/reporte/iniciativas-aprobadas', async (req, res) => {
+    try {
+        const sesion = obtenerUsuarioOpcional(req);
+        const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
+
+        const proyRes = await pool.query(`
+            SELECT p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
+                   COALESCE(i.nombre_completo, p.autor, 'Mesa Directiva') AS autor,
+                   COALESCE(c.nombre, 'Plenaria') AS comision,
+                   p.tipo_documento, p.estado, p.visible_publico, p.fecha_radicacion
+            FROM proyectos p
+            LEFT JOIN integrantes i ON p.id_autor = i.id_integrante
+            LEFT JOIN comisiones c ON p.id_comision_asignada = c.id_comision
+            ${puedeVerPrivados ? '' : 'WHERE p.visible_publico = TRUE'}
+            ORDER BY p.id_proyecto ASC
+        `);
+
+        const votRes = await pool.query(`
+            SELECT v.id_votacion, v.id_proyecto, v.ronda_numero, v.resultado_final, v.estado,
+                   COUNT(CASE WHEN vo.opcion = 'SI' THEN 1 END)::int AS votos_si,
+                   COUNT(CASE WHEN vo.opcion = 'NO' THEN 1 END)::int AS votos_no,
+                   COUNT(CASE WHEN vo.opcion = 'ABSTENCION' THEN 1 END)::int AS votos_abs
+            FROM votaciones v
+            LEFT JOIN votos vo ON v.id_votacion = vo.id_votacion
+            WHERE v.id_proyecto IS NOT NULL
+            GROUP BY v.id_votacion
+            ORDER BY v.id_votacion DESC
+        `);
+
+        const votacionPorProyecto = new Map();
+        for (const v of votRes.rows) {
+            if (!votacionPorProyecto.has(v.id_proyecto)) {
+                votacionPorProyecto.set(v.id_proyecto, v);
+            }
+        }
+
+        const todas = proyRes.rows.map((p) => {
+            const vot = votacionPorProyecto.get(p.id_proyecto) || null;
+            return {
+                ...p,
+                votacion: vot ? {
+                    votos_si: vot.votos_si,
+                    votos_no: vot.votos_no,
+                    votos_abs: vot.votos_abs,
+                    ronda_numero: vot.ronda_numero || 1,
+                    resultado_final: vot.resultado_final || (vot.estado === 'Abierta' ? 'En Votación' : p.estado)
+                } : null
+            };
+        });
+
+        const aprobadas = todas.filter((p) => {
+            const est = normalizar(p.estado);
+            const resVot = normalizar(p.votacion?.resultado_final);
+            return est === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
+        });
+
+        const conteoAutores = new Map();
+        for (const item of aprobadas) {
+            const autorKey = (item.autor || 'Mesa Directiva').trim();
+            conteoAutores.set(autorKey, (conteoAutores.get(autorKey) || 0) + 1);
+        }
+
+        const cuadro_honor = Array.from(conteoAutores.entries())
+            .map(([autor, total_aprobadas]) => ({ autor, total_aprobadas }))
+            .sort((a, b) => b.total_aprobadas - a.total_aprobadas || a.autor.localeCompare(b.autor, 'es'));
+
+        res.json({ aprobadas, todas, cuadro_honor });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -2010,7 +2101,7 @@ async function dictaminarYCerrarVotacion(id_votacion) {
         let nuevoEstadoProyecto = 'Archivado';
 
         if (si > no && si > abs) {
-            resultado_final = 'ACEPTADA';
+            resultado_final = 'APROBADA';
             mensaje_veredicto = `Resultado final: ${si} votos por el SÍ frente a ${no} por el NO (${abs} abstenciones). Proposición APROBADA por mayoría.`;
             nuevoEstadoProyecto = 'Aprobado';
         } else if (abs > si && abs > no) {
@@ -2101,7 +2192,11 @@ app.post('/api/votaciones', verificarAdmin, async (req, res) => {
 app.get('/api/votaciones/:id/votos', async (req, res) => {
     try {
         const votRes = await pool.query(`
-            SELECT v.*, p.codigo_radicado AS proyecto_codigo, p.tipo_documento AS proyecto_tipo
+            SELECT v.*,
+                   p.codigo_radicado,
+                   p.tipo_documento,
+                   p.codigo_radicado AS proyecto_codigo,
+                   p.tipo_documento AS proyecto_tipo
             FROM votaciones v
             LEFT JOIN proyectos p ON v.id_proyecto = p.id_proyecto
             WHERE v.id_votacion = $1
@@ -2234,6 +2329,21 @@ app.delete('/api/votaciones/:id', verificarAdmin, async (req, res) => {
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
+});
+
+// =====================================================================
+// SERVIR FRONTEND (PUBLIC/INDEX.HTML O INDEX.HTML EN RAÍZ)
+// =====================================================================
+app.get('/', (req, res) => {
+    const rutaPublic = path.join(__dirname, 'public', 'index.html');
+    const rutaRaiz = path.join(__dirname, 'index.html');
+    if (fs.existsSync(rutaPublic)) {
+        return res.sendFile(rutaPublic);
+    }
+    if (fs.existsSync(rutaRaiz)) {
+        return res.sendFile(rutaRaiz);
+    }
+    res.status(404).send('No se encontró index.html');
 });
 
 // =====================================================================
