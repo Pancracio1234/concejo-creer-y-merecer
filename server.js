@@ -326,6 +326,7 @@ async function inicializarBaseDatos() {
                 estado VARCHAR(50) DEFAULT 'Radicado',
                 visible_publico BOOLEAN DEFAULT TRUE,
                 archivo_nombre VARCHAR(255),
+                archivo_tipo VARCHAR(120),
                 archivo_contenido TEXT,
                 fecha_radicacion TIMESTAMP DEFAULT NOW()
             );
@@ -429,6 +430,7 @@ async function inicializarBaseDatos() {
             `ALTER TABLE proyectos ALTER COLUMN id_autor DROP NOT NULL`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS visible_publico BOOLEAN DEFAULT TRUE`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_nombre VARCHAR(255)`,
+            `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_tipo VARCHAR(120)`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_contenido TEXT`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(80) DEFAULT 'Proposición'`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS autor VARCHAR(180) DEFAULT 'Mesa Directiva'`,
@@ -1512,8 +1514,15 @@ app.get('/api/proyectos', async (req, res) => {
                    p.id_autor, p.id_comision_asignada,
                    COALESCE(c.nombre, 'Plenaria') AS comision,
                    COALESCE(c.nombre, 'Plenaria') AS nombre_comision,
-                   p.tipo_documento, p.estado, p.visible_publico,
-                   p.archivo_nombre, p.archivo_contenido, p.fecha_radicacion
+                   p.tipo_documento, p.estado,
+                   p.visible_publico,
+                   p.visible_publico AS es_publico,
+                   p.archivo_nombre,
+                   p.archivo_tipo,
+                   (p.archivo_contenido IS NOT NULL) AS tiene_adjunto,
+                   p.archivo_contenido,
+                   p.archivo_contenido AS archivo_base64,
+                   p.fecha_radicacion
             FROM proyectos p
             LEFT JOIN integrantes i ON p.id_autor = i.id_integrante
             LEFT JOIN comisiones c ON p.id_comision_asignada = c.id_comision
@@ -1522,6 +1531,45 @@ app.get('/api/proyectos', async (req, res) => {
         `;
         const result = await pool.query(query);
         res.json(result.rows);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/api/proyectos/:id', async (req, res) => {
+    try {
+        const sesion = obtenerUsuarioOpcional(req);
+        const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
+
+        const result = await pool.query(`
+            SELECT p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
+                   COALESCE(i.nombre_completo, p.autor, 'Mesa Directiva') AS autor,
+                   p.id_autor, p.id_comision_asignada,
+                   COALESCE(c.nombre, 'Plenaria') AS comision,
+                   COALESCE(c.nombre, 'Plenaria') AS nombre_comision,
+                   p.tipo_documento, p.estado,
+                   p.visible_publico,
+                   p.visible_publico AS es_publico,
+                   p.archivo_nombre,
+                   p.archivo_tipo,
+                   (p.archivo_contenido IS NOT NULL) AS tiene_adjunto,
+                   p.archivo_contenido,
+                   p.archivo_contenido AS archivo_base64,
+                   p.fecha_radicacion
+            FROM proyectos p
+            LEFT JOIN integrantes i ON p.id_autor = i.id_integrante
+            LEFT JOIN comisiones c ON p.id_comision_asignada = c.id_comision
+            WHERE p.id_proyecto = $1
+        `, [req.params.id]);
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({ error: 'Documento no encontrado.' });
+        }
+        const doc = result.rows[0];
+        if (!doc.visible_publico && !puedeVerPrivados) {
+            return res.status(403).json({ error: 'Acceso denegado a documento privado.' });
+        }
+        res.json(doc);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1546,7 +1594,9 @@ async function radicarProposicionAdminHandler(req, res) {
             visible_publico,
             es_publico,
             archivo_nombre,
-            archivo_contenido
+            archivo_tipo,
+            archivo_contenido,
+            archivo_base64
         } = req.body;
 
         if (!titulo || !titulo.trim()) {
@@ -1565,14 +1615,15 @@ async function radicarProposicionAdminHandler(req, res) {
         const comId = rawCom ? parseInt(rawCom, 10) : null;
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
+        const contenidoArchivo = archivo_contenido || archivo_base64 || null;
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
                 codigo_radicado, titulo, descripcion, autor, id_autor,
                 id_comision_asignada, tipo_documento, estado, visible_publico,
-                archivo_nombre, archivo_contenido
+                archivo_nombre, archivo_tipo, archivo_contenido
             )
-            VALUES ($1, $2, $3, $4, $5, $6, 'Proposición', 'Radicado', $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, 'Proposición', 'Radicado', $7, $8, $9, $10)
             RETURNING *
         `, [
             codigoInterno,
@@ -1583,10 +1634,12 @@ async function radicarProposicionAdminHandler(req, res) {
             comId,
             esPublico,
             archivo_nombre || null,
-            archivo_contenido || null
+            archivo_tipo || null,
+            contenidoArchivo
         ]);
 
         res.status(201).json({
+            ...inserted.rows[0],
             proyecto: inserted.rows[0],
             codigo_radicado: inserted.rows[0].codigo_radicado
         });
@@ -1613,7 +1666,9 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             visible_publico,
             es_publico,
             archivo_nombre,
-            archivo_contenido
+            archivo_tipo,
+            archivo_contenido,
+            archivo_base64
         } = req.body;
 
         if (!titulo || !titulo.trim()) {
@@ -1636,14 +1691,15 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
         const comId = rawCom ? parseInt(rawCom, 10) : null;
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
+        const contenidoArchivo = archivo_contenido || archivo_base64 || null;
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
                 codigo_radicado, titulo, descripcion, autor, id_autor,
                 id_comision_asignada, tipo_documento, estado, visible_publico,
-                archivo_nombre, archivo_contenido
+                archivo_nombre, archivo_tipo, archivo_contenido
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Radicado', $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Radicado', $8, $9, $10, $11)
             RETURNING *
         `, [
             codigoFinal,
@@ -1655,7 +1711,8 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             tipoDoc,
             esPublico,
             archivo_nombre || null,
-            archivo_contenido || null
+            archivo_tipo || null,
+            contenidoArchivo
         ]);
 
         res.status(201).json(inserted.rows[0]);
@@ -1785,7 +1842,7 @@ Reglas de respuesta:
 app.post('/api/ia/ayuda', asistenteAyudaHandler);
 app.post('/api/ia/asistente', asistenteAyudaHandler);
 
-app.post('/api/ia/proposicion-desde-foto', verificarAdmin, async (req, res) => {
+async function proposicionDesdeFotoIAHandler(req, res) {
     try {
         if (!process.env.GEMINI_API_KEY) {
             return res.status(503).json({ error: 'Para usar Foto a Proposición con IA debes agregar la variable GEMINI_API_KEY en Render (Environment).' });
@@ -1870,14 +1927,15 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
         const comId = rawCom ? parseInt(rawCom, 10) : null;
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
+        const dataUrlFinal = imagen_base64.startsWith('data:') ? imagen_base64 : `data:${mimeFinal};base64,${base64Limpio}`;
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
                 codigo_radicado, titulo, descripcion, autor, id_autor,
                 id_comision_asignada, tipo_documento, estado, visible_publico,
-                archivo_nombre, archivo_contenido
+                archivo_nombre, archivo_tipo, archivo_contenido
             )
-            VALUES ($1, $2, $3, $4, NULL, $5, 'Proposición', 'Radicado', $6, $7, $8)
+            VALUES ($1, $2, $3, $4, NULL, $5, 'Proposición', 'Radicado', $6, $7, $8, $9)
             RETURNING *
         `, [
             codigoInterno,
@@ -1887,10 +1945,12 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
             comId,
             esPublico,
             `proposicion-ia.${mimeFinal.includes('png') ? 'png' : 'jpg'}`,
-            imagen_base64.startsWith('data:') ? imagen_base64 : `data:${mimeFinal};base64,${base64Limpio}`
+            mimeFinal,
+            dataUrlFinal
         ]);
 
         res.status(201).json({
+            ...inserted.rows[0],
             proyecto: inserted.rows[0],
             extraccion: datosIA
         });
@@ -1899,7 +1959,10 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
         console.error('Error en /api/ia/proposicion-desde-foto:', err);
         res.status(500).json({ error: 'No se pudo procesar la proposición desde la imagen.' });
     }
-});
+}
+
+app.post('/api/ia/proposicion-desde-foto', verificarAdmin, proposicionDesdeFotoIAHandler);
+app.post('/api/proyectos/desde-foto-ia', verificarAdmin, proposicionDesdeFotoIAHandler);
 
 // =====================================================================
 // 7. SISTEMA DE VOTACIÓN NOMINAL, CRONÓMETRO DE URNA Y VEREDICTO
