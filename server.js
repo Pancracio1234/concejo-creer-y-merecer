@@ -1785,6 +1785,7 @@ async function radicarProposicionAdminHandler(req, res) {
             codigo_radicado: fila.codigo_radicado
         });
         emitirEventoTiempoReal('proyectos');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1864,6 +1865,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             tiene_adjunto: Boolean(fila.archivo_contenido || fila.archivo_html)
         });
         emitirEventoTiempoReal('proyectos');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1878,6 +1880,7 @@ app.put('/api/proyectos/:id/estado', verificarAdmin, async (req, res) => {
         await pool.query('UPDATE proyectos SET estado = $1 WHERE id_proyecto = $2', [req.body?.estado, idProy]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1894,6 +1897,7 @@ app.put('/api/proyectos/:id/visibilidad', verificarAdmin, async (req, res) => {
         await pool.query('UPDATE proyectos SET visible_publico = $1 WHERE id_proyecto = $2', [esPublico, idProy]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1908,6 +1912,7 @@ app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
         await pool.query('DELETE FROM proyectos WHERE id_proyecto = $1', [idProy]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1920,6 +1925,7 @@ async function obtenerBalanceLegislativoHandler(req, res) {
     try {
         const sesion = obtenerUsuarioOpcional(req);
         const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
+        const idSesFiltro = parseEnteroPositivo(req.query?.id_sesion);
 
         const proyRes = await pool.query(`
             SELECT p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
@@ -1934,16 +1940,17 @@ async function obtenerBalanceLegislativoHandler(req, res) {
         `);
 
         const votRes = await pool.query(`
-            SELECT v.id_votacion, v.id_proyecto, v.ronda_numero, v.resultado_final, v.estado,
+            SELECT v.id_votacion, v.id_sesion, v.id_proyecto, v.ronda_numero, v.resultado_final, v.estado,
                    COUNT(CASE WHEN vo.opcion = 'SI' THEN 1 END)::int AS votos_si,
                    COUNT(CASE WHEN vo.opcion = 'NO' THEN 1 END)::int AS votos_no,
                    COUNT(CASE WHEN vo.opcion = 'ABSTENCION' THEN 1 END)::int AS votos_abs
             FROM votaciones v
             LEFT JOIN votos vo ON v.id_votacion = vo.id_votacion
             WHERE v.id_proyecto IS NOT NULL
+              ${idSesFiltro ? 'AND (v.id_sesion = $1 OR v.id_sesion IS NULL)' : ''}
             GROUP BY v.id_votacion
             ORDER BY v.id_votacion DESC
-        `);
+        `, idSesFiltro ? [idSesFiltro] : []);
 
         const votacionPorProyecto = new Map();
         for (const v of votRes.rows) {
@@ -1968,32 +1975,47 @@ async function obtenerBalanceLegislativoHandler(req, res) {
             };
         });
 
-        const aprobadas = todas.filter((p) => {
+        const esAprobada = (p) => {
             const est = normalizar(p.estado);
             const resVot = normalizar(p.votacion?.resultado_final);
-            return est === 'aprobado' || est === 'aprobada' || resVot === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
-        });
+            return est === 'aprobado' || est === 'aprobada' || est === 'aceptada' ||
+                   resVot === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
+        };
 
-        const negadas = todas.filter((p) => {
+        const esArchivadaONegada = (p) => {
             const est = normalizar(p.estado);
             const resVot = normalizar(p.votacion?.resultado_final);
-            return est === 'negado' || est === 'negada' || est === 'rechazado' || est === 'rechazada' || est === 'archivado' ||
-                   resVot === 'negado' || resVot === 'negada' || resVot === 'rechazado' || resVot === 'rechazada' || resVot === 'archivada_abstencion';
-        });
+            return est === 'negado' || est === 'negada' || est === 'rechazado' || est === 'rechazada' ||
+                   est === 'archivado' || est === 'archivada' ||
+                   resVot === 'negado' || resVot === 'negada' || resVot === 'rechazado' ||
+                   resVot === 'rechazada' || resVot === 'archivada_abstencion';
+        };
+
+        const aprobadas = todas.filter(esAprobada);
+        const negadas = todas.filter((p) => !esAprobada(p) && esArchivadaONegada(p));
+        const en_tramite = todas.filter((p) => !esAprobada(p) && !esArchivadaONegada(p));
 
         const conteoAutores = new Map();
-        for (const item of aprobadas) {
+        for (const item of todas) {
             const autorKey = (item.autor || 'Mesa Directiva').trim();
-            conteoAutores.set(autorKey, (conteoAutores.get(autorKey) || 0) + 1);
+            const prev = conteoAutores.get(autorKey) || { autor: autorKey, iniciativas_radicadas: 0, total_aprobadas: 0 };
+            prev.iniciativas_radicadas += 1;
+            if (esAprobada(item)) prev.total_aprobadas += 1;
+            conteoAutores.set(autorKey, prev);
         }
 
-        const cuadro_honor = Array.from(conteoAutores.entries())
-            .map(([autor, total_aprobadas]) => ({ autor, total_aprobadas }))
-            .sort((a, b) => b.total_aprobadas - a.total_aprobadas || a.autor.localeCompare(b.autor, 'es'));
+        const cuadro_honor = Array.from(conteoAutores.values())
+            .sort((a, b) => b.total_aprobadas - a.total_aprobadas || b.iniciativas_radicadas - a.iniciativas_radicadas || a.autor.localeCompare(b.autor, 'es'));
 
         res.json({
+            total_iniciativas: todas.length,
+            total_aprobadas: aprobadas.length,
+            total_en_tramite: en_tramite.length,
+            total_archivadas: negadas.length,
             aprobadas,
             negadas,
+            archivadas: negadas,
+            en_tramite,
             todas,
             proposiciones: todas,
             cuadro_honor,
@@ -2213,6 +2235,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
             extraccion: datosIA
         });
         emitirEventoTiempoReal('proyectos');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         console.error('Error en /api/ia/proposicion-desde-foto:', err);
         res.status(500).json({ error: 'No se pudo procesar la proposición desde la imagen.' });
@@ -2310,6 +2333,7 @@ async function dictaminarYCerrarVotacion(id_votacion) {
                 emitirEventoTiempoReal('proyectos');
             }
             emitirEventoTiempoReal('votaciones');
+            emitirEventoTiempoReal('acta');
             return updated.rows[0];
         }
 
@@ -2389,6 +2413,7 @@ app.post('/api/votaciones', verificarAdmin, async (req, res) => {
 
         res.status(201).json({ ...inserted.rows[0], ronda: 1, segundos_restantes: duracion });
         emitirEventoTiempoReal('votaciones');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -2545,6 +2570,7 @@ app.put('/api/votaciones/:id/estado', verificarAdmin, async (req, res) => {
                 WHERE id_votacion = $2
             `, [new Date().toISOString(), idVot]);
             emitirEventoTiempoReal('votaciones');
+            emitirEventoTiempoReal('acta');
         }
         res.json({ ok: true });
     } catch (err) {
@@ -2576,6 +2602,7 @@ app.post('/api/votaciones/:id/repetir', verificarAdmin, async (req, res) => {
         const fila = updated.rows[0] || { id_votacion: idVot, ronda_numero: 2 };
         res.json({ ok: true, ...fila, ronda: fila.ronda_numero || 2 });
         emitirEventoTiempoReal('votaciones');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -2590,6 +2617,7 @@ app.delete('/api/votaciones/:id', verificarAdmin, async (req, res) => {
         await pool.query('DELETE FROM votaciones WHERE id_votacion = $1', [idVot]);
         res.json({ ok: true });
         emitirEventoTiempoReal('votaciones');
+        emitirEventoTiempoReal('acta');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
