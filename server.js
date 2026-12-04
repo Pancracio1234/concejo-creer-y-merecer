@@ -41,19 +41,21 @@ const pool = new Pool({
     connectionTimeoutMillis: 8000
 });
 
-const ai = (process.env.GEMINI_API_KEY && GoogleGenAI)
-    ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+const ai = ((process.env.GEMINI_API_KEY || '').trim() && GoogleGenAI)
+    ? new GoogleGenAI({ apiKey: (process.env.GEMINI_API_KEY || '').trim() })
     : null;
 
-async function consultarGemini({ contents, systemInstruction, temperature = 0.3 }) {
-    const apiKey = process.env.GEMINI_API_KEY;
+async function consultarGemini({ contents, systemInstruction, temperature = 0.25 }) {
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     if (!apiKey) {
-        throw new Error('Falta GEMINI_API_KEY');
+        throw new Error('Falta GEMINI_API_KEY en las variables de entorno.');
     }
+
+    const modelo = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 
     if (ai) {
         const response = await ai.models.generateContent({
-            model: 'gemini-2.5-flash',
+            model: modelo,
             contents,
             config: {
                 ...(systemInstruction ? { systemInstruction } : {}),
@@ -88,7 +90,7 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.3 
     }
 
     const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelo)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -102,6 +104,25 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.3 
     }
 
     return data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+}
+
+function parsearJsonSeguro(texto) {
+    const limpio = (texto || '')
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+    try {
+        return JSON.parse(limpio);
+    } catch (_) {
+        const inicio = limpio.indexOf('{');
+        const fin = limpio.lastIndexOf('}');
+        if (inicio !== -1 && fin !== -1 && fin > inicio) {
+            return JSON.parse(limpio.slice(inicio, fin + 1));
+        }
+        return null;
+    }
 }
 
 const CLAVE_ADMIN = process.env.ADMIN_PASSWORD || 'Concejo2026)';
@@ -2075,7 +2096,7 @@ async function asistenteAyudaHandler(req, res) {
             return res.status(400).json({ error: 'Escribe una pregunta para el asistente.' });
         }
 
-        if (!process.env.GEMINI_API_KEY) {
+        if (!(process.env.GEMINI_API_KEY || '').trim()) {
             return res.json({ respuesta: respuestaReglamentariaLocal(pregunta) });
         }
 
@@ -2122,42 +2143,53 @@ app.post('/api/asistente-ia/chat', asistenteAyudaHandler);
 
 async function proposicionDesdeFotoIAHandler(req, res) {
     try {
-        if (!process.env.GEMINI_API_KEY) {
-            return res.status(503).json({ error: 'Para usar Foto a Proposición con IA debes agregar la variable GEMINI_API_KEY en Render (Environment).' });
+        const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+        if (!apiKey) {
+            return res.status(503).json({
+                error: 'Para usar la transcripción de imágenes con IA debes configurar GEMINI_API_KEY en el servidor.'
+            });
         }
 
-        const {
-            imagen_base64,
-            mime_type,
-            autor,
-            autor_manual,
-            id_comision_asignada,
-            id_comision,
-            visible_publico,
-            es_publico
-        } = req.body || {};
+        const body = req.body || {};
+        const imagenRaw =
+            body.imagen_base64 ||
+            body.imagen ||
+            body.image ||
+            body.archivo_contenido ||
+            body.archivo_base64 ||
+            body.fileBase64 ||
+            '';
 
-        if (!imagen_base64 || typeof imagen_base64 !== 'string') {
-            return res.status(400).json({ error: 'Debe enviar una foto o imagen de la proposición.' });
+        if (typeof imagenRaw !== 'string' || !imagenRaw.trim()) {
+            return res.status(400).json({
+                error: 'No se recibió ninguna imagen válida para transcribir.'
+            });
         }
 
-        const base64Limpio = imagen_base64.includes(',')
-            ? imagen_base64.split(',')[1]
-            : imagen_base64;
+        const trimImg = imagenRaw.trim();
+        const base64Limpio = trimImg.includes(',') ? trimImg.split(',')[1].trim() : trimImg;
 
-        const mimeFinal = mime_type ||
-            (imagen_base64.startsWith('data:')
-                ? imagen_base64.substring(5, imagen_base64.indexOf(';'))
-                : 'image/jpeg');
+        let mimeFinal = (
+            body.mime_type ||
+            body.mimeType ||
+            body.archivo_tipo ||
+            body.tipo_archivo ||
+            ''
+        ).toString().trim();
+
+        if (!mimeFinal && trimImg.startsWith('data:')) {
+            const matchMime = trimImg.match(/^data:([^;]+);base64,/i);
+            if (matchMime) mimeFinal = matchMime[1];
+        }
+        if (!mimeFinal) mimeFinal = 'image/jpeg';
 
         const promptExtraccion = `
-Analiza esta imagen de una proposición parlamentaria.
-Extrae y redacta el contenido de forma clara, formal y fiel al texto original, corrigiendo errores menores de ortografía o escritura a mano sin alterar el sentido político o jurídico.
-Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni texto extra) con estas claves:
+Transcribe fielmente el texto de esta imagen de proposición o documento parlamentario y redacta una versión clara y formal en español, corrigiendo errores ortográficos menores o de escritura a mano sin alterar el sentido original.
+Responde ÚNICAMENTE con un objeto JSON válido con estas claves exactas:
 {
-  "titulo": "Título conciso y formal de la proposición",
-  "descripcion": "Texto completo y estructurado de la proposición listo para presentar en sesión",
-  "autor_detectado": "Nombre del concejal o autor si aparece en la foto, o null si no aparece"
+  "titulo": "Título conciso y formal",
+  "descripcion": "Texto completo transcrito y organizado",
+  "autor_detectado": "Nombre del autor si aparece o null"
 }
 `;
 
@@ -2174,38 +2206,30 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
             temperature: 0.2
         });
 
-        const textoCrudo = (respuestaTexto || '')
-            .replace(/^```json\s*/i, '')
-            .replace(/^```\s*/i, '')
-            .replace(/\s*```$/i, '')
-            .trim();
+        const datosIA = parsearJsonSeguro(respuestaTexto) || {
+            titulo: 'Proposición transcrita desde imagen',
+            descripcion: (respuestaTexto || '').trim(),
+            autor_detectado: null
+        };
 
-        let datosIA;
-        try {
-            datosIA = JSON.parse(textoCrudo);
-        } catch (e) {
-            datosIA = {
-                titulo: 'Proposición radicada por fotografía',
-                descripcion: textoCrudo,
-                autor_detectado: null
-            };
-        }
+        const tituloFinal = (datosIA.titulo || 'Proposición transcrita desde imagen').toString().trim();
+        const descripcionFinal = (datosIA.descripcion || '').toString().trim();
 
-        const tituloFinal = (datosIA.titulo || 'Proposición sin título').trim();
-        const descripcionFinal = (datosIA.descripcion || '').trim();
-        const autorInput = autor || autor_manual;
-        const autorFinal = (autorInput && autorInput.trim())
-            ? autorInput.trim()
-            : (datosIA.autor_detectado && String(datosIA.autor_detectado).trim())
+        const autorInput = body.autor || body.autor_manual || body.ponente;
+        const autorFinal = (autorInput && String(autorInput).trim())
+            ? String(autorInput).trim()
+            : (datosIA.autor_detectado && String(datosIA.autor_detectado).trim() && normalizar(datosIA.autor_detectado) !== 'null')
                 ? String(datosIA.autor_detectado).trim()
-                : 'Mesa Directiva';
+                : (req.admin?.nombre_admin || 'Mesa Directiva');
 
         const codigoInterno = await generarCodigoInterno('Proposición');
-        const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
+        const rawCom = body.id_comision_asignada ?? body.id_comision ?? body.comision_id;
         const comId = parseEnteroPositivo(rawCom);
-        const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
+        const rawVis = body.visible_publico ?? body.es_publico ?? body.publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
-        const dataUrlFinal = imagen_base64.startsWith('data:') ? imagen_base64 : `data:${mimeFinal};base64,${base64Limpio}`;
+        const dataUrlFinal = trimImg.startsWith('data:')
+            ? trimImg
+            : `data:${mimeFinal};base64,${base64Limpio}`;
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
@@ -2222,23 +2246,26 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
             autorFinal,
             comId,
             esPublico,
-            `proposicion-ia.${mimeFinal.includes('png') ? 'png' : 'jpg'}`,
+            `transcripcion-ia.${mimeFinal.includes('png') ? 'png' : 'jpg'}`,
             mimeFinal,
             dataUrlFinal
         ]);
 
+        const fila = inserted.rows[0];
         res.status(201).json({
-            ...inserted.rows[0],
-            archivo_url: inserted.rows[0].archivo_contenido,
-            es_publico: inserted.rows[0].visible_publico,
-            proyecto: inserted.rows[0],
+            ...fila,
+            archivo_url: fila.archivo_contenido,
+            es_publico: fila.visible_publico,
+            proyecto: fila,
             extraccion: datosIA
         });
         emitirEventoTiempoReal('proyectos');
         emitirEventoTiempoReal('acta');
     } catch (err) {
-        console.error('Error en /api/ia/proposicion-desde-foto:', err);
-        res.status(500).json({ error: 'No se pudo procesar la proposición desde la imagen.' });
+        console.error('❌ Error en transcripción de imagen con IA:', err);
+        res.status(500).json({
+            error: err.message || 'No se pudo transcribir la imagen con la IA.'
+        });
     }
 }
 
