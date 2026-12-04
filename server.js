@@ -16,8 +16,9 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+// Límite ampliado a 150mb para soportar PDFs/DOCX pesados codificados en Base64
+app.use(express.json({ limit: '150mb' }));
+app.use(express.urlencoded({ extended: true, limit: '150mb' }));
 
 // Evitar caché en todas las rutas de la API para garantizar datos en tiempo real
 app.use('/api', (req, res, next) => {
@@ -1548,6 +1549,8 @@ app.get('/api/proyectos', async (req, res) => {
         const sesion = obtenerUsuarioOpcional(req);
         const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
 
+        // Optimización de RAM: No se incluye p.archivo_contenido en el listado general;
+        // los adjuntos pesados se descargan individualmente en GET /api/proyectos/:id
         const query = `
             SELECT DISTINCT ON (p.id_proyecto)
                    p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
@@ -1560,9 +1563,6 @@ app.get('/api/proyectos', async (req, res) => {
                    p.visible_publico AS es_publico,
                    p.archivo_nombre,
                    p.archivo_tipo,
-                   p.archivo_contenido,
-                   p.archivo_contenido AS archivo_url,
-                   p.archivo_contenido AS archivo_base64,
                    p.archivo_html,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_archivo,
@@ -1675,7 +1675,10 @@ async function radicarProposicionAdminHandler(req, res) {
                 archivo_nombre, archivo_tipo, archivo_contenido, archivo_html
             )
             VALUES ($1, $2, $3, $4, $5, $6, 'Proposición', 'Radicado', $7, $8, $9, $10, $11)
-            RETURNING *
+            RETURNING id_proyecto, codigo_radicado, titulo, descripcion, autor, id_autor,
+                      id_comision_asignada, tipo_documento, estado, visible_publico,
+                      archivo_nombre, archivo_tipo, archivo_html, fecha_radicacion,
+                      (archivo_contenido IS NOT NULL OR archivo_html IS NOT NULL) AS tiene_adjunto
         `, [
             codigoInterno,
             titulo.trim(),
@@ -1693,10 +1696,8 @@ async function radicarProposicionAdminHandler(req, res) {
         const fila = inserted.rows[0];
         res.status(201).json({
             ...fila,
-            archivo_url: fila.archivo_contenido,
-            archivo_base64: fila.archivo_contenido,
             es_publico: fila.visible_publico,
-            tiene_adjunto: Boolean(fila.archivo_contenido || fila.archivo_html),
+            tiene_archivo: fila.tiene_adjunto,
             proyecto: fila,
             codigo_radicado: fila.codigo_radicado
         });
@@ -1753,7 +1754,10 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
                 archivo_nombre, archivo_tipo, archivo_contenido, archivo_html
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Radicado', $8, $9, $10, $11, $12)
-            RETURNING *
+            RETURNING id_proyecto, codigo_radicado, titulo, descripcion, autor, id_autor,
+                      id_comision_asignada, tipo_documento, estado, visible_publico,
+                      archivo_nombre, archivo_tipo, archivo_html, fecha_radicacion,
+                      (archivo_contenido IS NOT NULL OR archivo_html IS NOT NULL) AS tiene_adjunto
         `, [
             codigoFinal,
             titulo.trim(),
@@ -1772,10 +1776,8 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
         const fila = inserted.rows[0];
         res.status(201).json({
             ...fila,
-            archivo_url: fila.archivo_contenido,
-            archivo_base64: fila.archivo_contenido,
             es_publico: fila.visible_publico,
-            tiene_adjunto: Boolean(fila.archivo_contenido || fila.archivo_html)
+            tiene_archivo: fila.tiene_adjunto
         });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
@@ -2072,7 +2074,10 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
                 archivo_nombre, archivo_tipo, archivo_contenido
             )
             VALUES ($1, $2, $3, $4, NULL, $5, 'Proposición', 'Radicado', $6, $7, $8, $9)
-            RETURNING *
+            RETURNING id_proyecto, codigo_radicado, titulo, descripcion, autor, id_autor,
+                      id_comision_asignada, tipo_documento, estado, visible_publico,
+                      archivo_nombre, archivo_tipo, fecha_radicacion,
+                      TRUE AS tiene_adjunto
         `, [
             codigoInterno,
             tituloFinal,
@@ -2087,7 +2092,6 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
 
         res.status(201).json({
             ...inserted.rows[0],
-            archivo_url: inserted.rows[0].archivo_contenido,
             es_publico: inserted.rows[0].visible_publico,
             proyecto: inserted.rows[0],
             extraccion: datosIA
@@ -2412,6 +2416,23 @@ app.delete('/api/votaciones/:id', verificarAdmin, async (req, res) => {
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
+});
+
+// =====================================================================
+// MANEJO GLOBAL DE ERRORES DE PAYLOAD / JSON PARA EVITAR RESPUESTAS HTML
+// =====================================================================
+app.use((err, req, res, next) => {
+    if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+        return res.status(413).json({
+            error: 'El archivo adjunto supera el tamaño máximo permitido (100 MB). Comprímelo o divídelo antes de radicar.'
+        });
+    }
+    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+        return res.status(400).json({
+            error: 'La carga del documento se interrumpió antes de completarse. Verifica tu conexión e intenta de nuevo.'
+        });
+    }
+    next(err);
 });
 
 // =====================================================================
