@@ -2225,17 +2225,29 @@ app.get('/api/votaciones', async (req, res) => {
 
 app.post('/api/votaciones', verificarAdmin, async (req, res) => {
     try {
-        const { id_sesion, id_proyecto, titulo, descripcion, ambito, duracion_seg, duracion_segundos } = req.body;
+        const { id_sesion, id_proyecto, titulo, asunto, descripcion, ambito, duracion_seg, duracion_segundos } = req.body;
         const proyId = id_proyecto ? parseInt(id_proyecto, 10) : null;
         const sesId = id_sesion ? parseInt(id_sesion, 10) : null;
         const duracion = parseInt(duracion_seg || duracion_segundos, 10) || 120;
+
+        let tituloFinal = (titulo || asunto || '').toString().trim();
+        if (!tituloFinal && proyId) {
+            const pRes = await pool.query('SELECT titulo, codigo_radicado FROM proyectos WHERE id_proyecto = $1', [proyId]);
+            if (pRes.rows.length > 0) {
+                tituloFinal = `${pRes.rows[0].codigo_radicado ? pRes.rows[0].codigo_radicado + ' - ' : ''}${pRes.rows[0].titulo}`;
+            }
+        }
+        if (!tituloFinal) {
+            return res.status(400).json({ error: 'Debe seleccionar una proposición o escribir el asunto a someter a votación.' });
+        }
+
         const ahoraISO = new Date().toISOString();
 
         const inserted = await pool.query(`
             INSERT INTO votaciones (id_sesion, id_proyecto, titulo, descripcion, ambito, duracion_seg, fecha_apertura, estado, ronda_numero)
             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Abierta', 1)
             RETURNING *
-        `, [sesId, proyId, titulo.trim(), (descripcion || '').trim(), ambito || 'Plenaria', duracion, ahoraISO]);
+        `, [sesId, proyId, tituloFinal, (descripcion || '').trim(), ambito || 'Plenaria', duracion, ahoraISO]);
 
         if (proyId) {
             await pool.query("UPDATE proyectos SET estado = 'En Debate' WHERE id_proyecto = $1", [proyId]);
@@ -2314,12 +2326,22 @@ app.get('/api/votaciones/:id/detalle', obtenerDetalleVotacionHandler);
 
 app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
     try {
-        const { opcion } = req.body;
-        if (!['SI', 'NO', 'ABSTENCION'].includes(opcion)) {
+        const idVot = parseInt(req.params.id, 10);
+        if (!idVot || isNaN(idVot)) {
+            return res.status(400).json({ error: 'No hay ninguna votación activa seleccionada.' });
+        }
+
+        const rawOpcion = normalizar(req.body?.opcion || req.body?.voto || '');
+        let opcionNormalizada = null;
+        if (rawOpcion === 'si' || rawOpcion === 'positivo' || rawOpcion === 'a favor') opcionNormalizada = 'SI';
+        else if (rawOpcion === 'no' || rawOpcion === 'negativo' || rawOpcion === 'en contra') opcionNormalizada = 'NO';
+        else if (rawOpcion.startsWith('abstencion') || rawOpcion === 'impedimento') opcionNormalizada = 'ABSTENCION';
+
+        if (!opcionNormalizada) {
             return res.status(400).json({ error: 'Opción de voto no válida.' });
         }
 
-        const votRes = await pool.query('SELECT * FROM votaciones WHERE id_votacion = $1', [req.params.id]);
+        const votRes = await pool.query('SELECT * FROM votaciones WHERE id_votacion = $1', [idVot]);
         if (votRes.rows.length === 0) {
             return res.status(404).json({ error: 'La votación no existe.' });
         }
@@ -2340,7 +2362,7 @@ app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
 
         const yaVoto = await pool.query(
             'SELECT id_voto FROM votos WHERE id_votacion = $1 AND id_integrante = $2',
-            [req.params.id, id_integrante]
+            [idVot, id_integrante]
         );
         if (yaVoto.rows.length > 0) {
             return res.status(400).json({ error: 'Su curul ya depositó su único voto definitivo en esta urna.' });
@@ -2348,7 +2370,7 @@ app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
 
         await pool.query(
             'INSERT INTO votos (id_votacion, id_integrante, opcion) VALUES ($1, $2, $3)',
-            [req.params.id, id_integrante, opcion]
+            [idVot, id_integrante, opcionNormalizada]
         );
 
         res.status(201).json({ ok: true });
