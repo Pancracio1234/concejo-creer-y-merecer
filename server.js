@@ -45,14 +45,7 @@ const ai = ((process.env.GEMINI_API_KEY || '').trim() && GoogleGenAI)
     ? new GoogleGenAI({ apiKey: (process.env.GEMINI_API_KEY || '').trim() })
     : null;
 
-async function consultarGemini({ contents, systemInstruction, temperature = 0.25 }) {
-    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    if (!apiKey) {
-        throw new Error('Falta GEMINI_API_KEY en las variables de entorno.');
-    }
-
-    const modelo = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
-
+async function llamarModeloGemini({ apiKey, modelo, contents, systemInstruction, temperature }) {
     if (ai) {
         const response = await ai.models.generateContent({
             model: modelo,
@@ -100,10 +93,48 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.25
 
     const data = await res.json();
     if (!res.ok) {
-        throw new Error(data.error?.message || `Error HTTP Gemini ${res.status}`);
+        const err = new Error(data.error?.message || `Error HTTP Gemini ${res.status}`);
+        err.status = res.status;
+        throw err;
     }
 
     return data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+}
+
+async function consultarGemini({ contents, systemInstruction, temperature = 0.25 }) {
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) {
+        throw new Error('Falta GEMINI_API_KEY en las variables de entorno.');
+    }
+
+    const modeloPrincipal = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+    const candidatos = Array.from(new Set([
+        modeloPrincipal,
+        'gemini-3.5-flash-lite',
+        'gemini-2.5-flash-lite'
+    ]));
+
+    let ultimoError = null;
+    for (const modelo of candidatos) {
+        try {
+            return await llamarModeloGemini({
+                apiKey,
+                modelo,
+                contents,
+                systemInstruction,
+                temperature
+            });
+        } catch (err) {
+            ultimoError = err;
+            const msg = String(err?.message || '').toLowerCase();
+            const esNoDisponible = err?.status === 404 || msg.includes('not found') || msg.includes('no longer available');
+            if (!esNoDisponible) {
+                throw err;
+            }
+        }
+    }
+
+    throw ultimoError || new Error('No se encontró un modelo de Gemini disponible.');
 }
 
 function parsearJsonSeguro(texto) {
