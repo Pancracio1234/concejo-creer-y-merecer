@@ -1810,9 +1810,9 @@ app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 6A. REPORTE Y ACTA OFICIAL DE INICIATIVAS APROBADAS
+// 6A. REPORTE Y ACTA OFICIAL DE INICIATIVAS / BALANCE LEGISLATIVO
 // =====================================================================
-app.get('/api/reporte/iniciativas-aprobadas', async (req, res) => {
+async function obtenerBalanceLegislativoHandler(req, res) {
     try {
         const sesion = obtenerUsuarioOpcional(req);
         const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
@@ -1852,6 +1852,8 @@ app.get('/api/reporte/iniciativas-aprobadas', async (req, res) => {
             const vot = votacionPorProyecto.get(p.id_proyecto) || null;
             return {
                 ...p,
+                radicado: p.codigo_radicado,
+                ponente: p.autor,
                 votacion: vot ? {
                     votos_si: vot.votos_si,
                     votos_no: vot.votos_no,
@@ -1868,6 +1870,13 @@ app.get('/api/reporte/iniciativas-aprobadas', async (req, res) => {
             return est === 'aprobado' || est === 'aprobada' || resVot === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
         });
 
+        const negadas = todas.filter((p) => {
+            const est = normalizar(p.estado);
+            const resVot = normalizar(p.votacion?.resultado_final);
+            return est === 'negado' || est === 'negada' || est === 'rechazado' || est === 'rechazada' || est === 'archivado' ||
+                   resVot === 'negado' || resVot === 'negada' || resVot === 'rechazado' || resVot === 'rechazada' || resVot === 'archivada_abstencion';
+        });
+
         const conteoAutores = new Map();
         for (const item of aprobadas) {
             const autorKey = (item.autor || 'Mesa Directiva').trim();
@@ -1878,11 +1887,22 @@ app.get('/api/reporte/iniciativas-aprobadas', async (req, res) => {
             .map(([autor, total_aprobadas]) => ({ autor, total_aprobadas }))
             .sort((a, b) => b.total_aprobadas - a.total_aprobadas || a.autor.localeCompare(b.autor, 'es'));
 
-        res.json({ aprobadas, todas, cuadro_honor });
+        res.json({
+            aprobadas,
+            negadas,
+            todas,
+            proposiciones: todas,
+            cuadro_honor,
+            ranking: cuadro_honor
+        });
     } catch (err) {
+        console.error('Error en balance legislativo:', err);
         res.status(500).json({ error: err.message });
     }
-});
+}
+
+app.get('/api/reporte/iniciativas-aprobadas', obtenerBalanceLegislativoHandler);
+app.get('/api/reportes/balance-legislativo', obtenerBalanceLegislativoHandler);
 
 // =====================================================================
 // 6B. ASISTENTE DE INTELIGENCIA ARTIFICIAL (CONCEPTOS, REGLAMENTO Y USO)
@@ -2140,27 +2160,31 @@ async function dictaminarYCerrarVotacion(id_votacion) {
         const abs = votosRes.rows.filter(v => v.opcion === 'ABSTENCION').length;
         const ronda = parseInt(vot.ronda_numero, 10) || 1;
 
-        let resultado_final = 'RECHAZADO';
-        let mensaje_veredicto = `Resultado final: ${si} SÍ, ${no} NO, ${abs} Abstenciones. La iniciativa NO alcanzó mayoría y queda RECHAZADA.`;
-        let nuevoEstadoProyecto = 'Rechazado';
+        let resultado_final = 'NEGADO';
+        let mensaje_veredicto = `Resultado final: ${no} votos por el NO frente a ${si} por el SÍ (${abs} abstenciones). Iniciativa NEGADA / ARCHIVADA.`;
+        let nuevoEstadoProyecto = 'Negado';
 
         if (si > no && si > abs) {
             resultado_final = 'APROBADO';
             mensaje_veredicto = `Resultado final: ${si} votos por el SÍ frente a ${no} por el NO (${abs} abstenciones). Iniciativa APROBADA por mayoría.`;
             nuevoEstadoProyecto = 'Aprobado';
+        } else if (no > si && no >= abs) {
+            resultado_final = 'NEGADO';
+            mensaje_veredicto = `Resultado final: ${no} votos por el NO frente a ${si} por el SÍ (${abs} abstenciones). Iniciativa NEGADA por mayoría.`;
+            nuevoEstadoProyecto = 'Negado';
         } else if (abs > si && abs > no) {
-            resultado_final = 'ARCHIVADA_ABSTENCION';
-            mensaje_veredicto = `Resultado final: Prevaleció la ABSTENCIÓN (${abs} votos) sobre el SÍ (${si}) y el NO (${no}). La iniciativa queda sin decisión.`;
-            nuevoEstadoProyecto = 'Rechazado';
+            resultado_final = 'NEGADO';
+            mensaje_veredicto = `Resultado final: Prevaleció la ABSTENCIÓN (${abs} votos) sobre el SÍ (${si}) y el NO (${no}). La iniciativa no alcanzó mayoría y queda NEGADA.`;
+            nuevoEstadoProyecto = 'Negado';
         } else if (si === no) {
             if (ronda < 2) {
                 resultado_final = 'EMPATE';
                 mensaje_veredicto = `EMPATE EN PRIMERA RONDA (${si} SÍ vs. ${no} NO, ${abs} abstenciones). De acuerdo con el reglamento, debe repetirse la votación.`;
                 nuevoEstadoProyecto = 'Empatado';
             } else {
-                resultado_final = 'RECHAZADO';
-                mensaje_veredicto = `SEGUNDO EMPATE CONSECUTIVO (${si} SÍ vs. ${no} NO, ${abs} abstenciones). La iniciativa queda definitivamente RECHAZADA.`;
-                nuevoEstadoProyecto = 'Rechazado';
+                resultado_final = 'NEGADO';
+                mensaje_veredicto = `SEGUNDO EMPATE CONSECUTIVO (${si} SÍ vs. ${no} NO, ${abs} abstenciones). La iniciativa queda definitivamente NEGADA.`;
+                nuevoEstadoProyecto = 'Negado';
             }
         }
 
