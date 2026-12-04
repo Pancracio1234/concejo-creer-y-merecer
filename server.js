@@ -16,11 +16,9 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-// Límite ampliado a 150mb para soportar PDFs/DOCX pesados codificados en Base64
 app.use(express.json({ limit: '150mb' }));
 app.use(express.urlencoded({ extended: true, limit: '150mb' }));
 
-// Evitar caché en todas las rutas de la API para garantizar datos en tiempo real
 app.use('/api', (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
@@ -43,7 +41,6 @@ const pool = new Pool({
     connectionTimeoutMillis: 8000
 });
 
-// Cliente Gemini IA (SDK si está instalado, o fetch nativo como respaldo)
 const ai = (process.env.GEMINI_API_KEY && GoogleGenAI)
     ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
     : null;
@@ -107,24 +104,18 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.3 
     return data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
 }
 
-// Claves institucionales
 const CLAVE_ADMIN = process.env.ADMIN_PASSWORD || 'Concejo2026)';
 const CLAVE_CONCEJAL = process.env.CONCEJAL_PASSWORD || 'CreerYMerecer2026';
 
-// Sesiones activas en memoria: token -> { rol, usuario }
 const sesionesActivas = new Map();
-// Índice rápido de sesión activa por concejal: id_integrante -> token
 const sesionPorConcejal = new Map();
 
-// Bloqueos instantáneos en memoria para evitar doble clic / condiciones de carrera
 const solicitudesEnProceso = new Set();
 const cierresEnProceso = new Set();
 
-// Caché en memoria para logo y marca de agua
 let cacheConfigVisual = null;
 let tablaMocionesVerificada = false;
 
-// Clientes conectados en tiempo real (SSE)
 const clientesSSE = new Set();
 
 function emitirEventoTiempoReal(tipo, extra = {}) {
@@ -1717,6 +1708,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             titulo,
             descripcion,
             id_autor,
+            id_integrante_autor,
             id_comision_asignada,
             id_comision,
             tipo_documento,
@@ -1730,7 +1722,8 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
         }
 
         let nombreAutor = (autor && autor.trim()) ? autor.trim() : 'Mesa Directiva';
-        const autorId = id_autor ? parseInt(id_autor, 10) : null;
+        const rawAutorId = id_autor !== undefined ? id_autor : id_integrante_autor;
+        const autorId = rawAutorId ? parseInt(rawAutorId, 10) : null;
         if (autorId) {
             const auRes = await pool.query('SELECT nombre_completo FROM integrantes WHERE id_integrante = $1', [autorId]);
             if (auRes.rows.length > 0) nombreAutor = auRes.rows[0].nombre_completo;
@@ -1872,7 +1865,7 @@ app.get('/api/reporte/iniciativas-aprobadas', async (req, res) => {
         const aprobadas = todas.filter((p) => {
             const est = normalizar(p.estado);
             const resVot = normalizar(p.votacion?.resultado_final);
-            return est === 'aprobado' || resVot === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
+            return est === 'aprobado' || est === 'aprobada' || resVot === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
         });
 
         const conteoAutores = new Map();
@@ -1930,8 +1923,9 @@ function respuestaReglamentariaLocal(pregunta) {
 
 async function asistenteAyudaHandler(req, res) {
     try {
-        const { pregunta, rol, historial } = req.body;
-        if (!pregunta || !pregunta.trim()) {
+        const pregunta = (req.body?.pregunta || req.body?.mensaje || '').trim();
+        const { rol, historial } = req.body || {};
+        if (!pregunta) {
             return res.status(400).json({ error: 'Escribe una pregunta para el asistente.' });
         }
 
@@ -1960,8 +1954,8 @@ Reglas de respuesta:
 `;
 
         const contextoHistorial = Array.isArray(historial) && historial.length > 0
-            ? historial.slice(-6).map(m => `${(m.emisor === 'user' || m.role === 'user') ? 'Usuario' : 'Asistente'}: ${m.texto || m.text || ''}`).join('\n') + `\nUsuario: ${pregunta.trim()}`
-            : pregunta.trim();
+            ? historial.slice(-6).map(m => `${(m.emisor === 'user' || m.role === 'user') ? 'Usuario' : 'Asistente'}: ${m.texto || m.text || ''}`).join('\n') + `\nUsuario: ${pregunta}`
+            : pregunta;
 
         const textoRespuesta = await consultarGemini({
             contents: contextoHistorial,
@@ -1972,12 +1966,13 @@ Reglas de respuesta:
         res.json({ respuesta: textoRespuesta || respuestaReglamentariaLocal(pregunta) });
     } catch (err) {
         console.error('Error en asistente IA:', err);
-        res.json({ respuesta: respuestaReglamentariaLocal(req.body?.pregunta || '') });
+        res.json({ respuesta: respuestaReglamentariaLocal(req.body?.pregunta || req.body?.mensaje || '') });
     }
 }
 
 app.post('/api/ia/ayuda', asistenteAyudaHandler);
 app.post('/api/ia/asistente', asistenteAyudaHandler);
+app.post('/api/asistente-ia/chat', asistenteAyudaHandler);
 
 async function proposicionDesdeFotoIAHandler(req, res) {
     try {
@@ -2200,14 +2195,22 @@ app.get('/api/votaciones', async (req, res) => {
         const { id_sesion } = req.query;
         const result = id_sesion
             ? await pool.query(`
-                SELECT v.*, p.codigo_radicado AS proyecto_codigo, p.tipo_documento AS proyecto_tipo
+                SELECT v.*,
+                       p.codigo_radicado,
+                       p.tipo_documento,
+                       p.codigo_radicado AS proyecto_codigo,
+                       p.tipo_documento AS proyecto_tipo
                 FROM votaciones v
                 LEFT JOIN proyectos p ON v.id_proyecto = p.id_proyecto
                 WHERE v.id_sesion = $1 OR v.id_sesion IS NULL
                 ORDER BY v.id_votacion DESC
             `, [id_sesion])
             : await pool.query(`
-                SELECT v.*, p.codigo_radicado AS proyecto_codigo, p.tipo_documento AS proyecto_tipo
+                SELECT v.*,
+                       p.codigo_radicado,
+                       p.tipo_documento,
+                       p.codigo_radicado AS proyecto_codigo,
+                       p.tipo_documento AS proyecto_tipo
                 FROM votaciones v
                 LEFT JOIN proyectos p ON v.id_proyecto = p.id_proyecto
                 ORDER BY v.id_votacion DESC
@@ -2282,7 +2285,9 @@ async function obtenerDetalleVotacionHandler(req, res) {
 
         const votosRes = await pool.query(`
             SELECT DISTINCT ON (vo.id_integrante)
-                   vo.id_voto, vo.id_votacion, vo.id_integrante, vo.opcion, vo.fecha_voto,
+                   vo.id_voto, vo.id_votacion, vo.id_integrante, vo.opcion,
+                   vo.opcion AS voto,
+                   vo.fecha_voto,
                    i.nombre_completo,
                    i.id_bancada,
                    i.id_comision,
@@ -2303,24 +2308,30 @@ async function obtenerDetalleVotacionHandler(req, res) {
         const no = votos.filter(v => v.opcion === 'NO').length;
         const abs = votos.filter(v => v.opcion === 'ABSTENCION').length;
 
+        const conteoObj = {
+            SI: si,
+            NO: no,
+            ABSTENCION: abs,
+            TOTAL: votos.length,
+            total: votos.length
+        };
+
         res.json({
             votacion: {
                 ...votacionActualizada,
-                ronda: votacionActualizada.ronda_numero || 1
+                ronda: votacionActualizada.ronda_numero || 1,
+                resultado_oficial: votacionActualizada.resultado_final || null
             },
             votos,
-            conteo: {
-                SI: si,
-                NO: no,
-                ABSTENCION: abs,
-                TOTAL: votos.length
-            }
+            conteo: conteoObj,
+            resumen: conteoObj
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 }
 
+app.get('/api/votaciones/:id', obtenerDetalleVotacionHandler);
 app.get('/api/votaciones/:id/votos', obtenerDetalleVotacionHandler);
 app.get('/api/votaciones/:id/detalle', obtenerDetalleVotacionHandler);
 
