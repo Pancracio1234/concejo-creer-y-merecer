@@ -1979,16 +1979,6 @@ async function obtenerBalanceLegislativoHandler(req, res) {
         const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
         const idSesFiltro = parseEnteroPositivo(req.query?.id_sesion);
 
-        const abiertasRes = await pool.query(`
-            SELECT * FROM votaciones
-            WHERE estado = 'Abierta'
-              ${idSesFiltro ? 'AND (id_sesion = $1 OR id_sesion IS NULL)' : ''}
-        `, idSesFiltro ? [idSesFiltro] : []);
-
-        for (const vAbierta of abiertasRes.rows) {
-            await evaluarYCerrarSiExpiro(vAbierta);
-        }
-
         const proyRes = await pool.query(`
             SELECT p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
                    COALESCE(i.nombre_completo, p.autor, 'Mesa Directiva') AS autor,
@@ -2002,57 +1992,37 @@ async function obtenerBalanceLegislativoHandler(req, res) {
         `);
 
         const votRes = await pool.query(`
-            SELECT v.id_votacion, v.id_sesion, v.id_proyecto, v.titulo AS titulo_votacion,
-                   v.ronda_numero, v.resultado_final, v.mensaje_veredicto, v.estado, v.fecha_cierre,
+            SELECT v.id_votacion, v.id_sesion, v.id_proyecto, v.ronda_numero, v.resultado_final, v.estado,
                    COUNT(CASE WHEN vo.opcion = 'SI' THEN 1 END)::int AS votos_si,
                    COUNT(CASE WHEN vo.opcion = 'NO' THEN 1 END)::int AS votos_no,
                    COUNT(CASE WHEN vo.opcion = 'ABSTENCION' THEN 1 END)::int AS votos_abs
             FROM votaciones v
             LEFT JOIN votos vo ON v.id_votacion = vo.id_votacion
-            WHERE 1=1
+            WHERE v.id_proyecto IS NOT NULL
               ${idSesFiltro ? 'AND (v.id_sesion = $1 OR v.id_sesion IS NULL)' : ''}
             GROUP BY v.id_votacion
             ORDER BY v.id_votacion DESC
         `, idSesFiltro ? [idSesFiltro] : []);
 
         const votacionPorProyecto = new Map();
-        const votacionPorTitulo = new Map();
-
         for (const v of votRes.rows) {
-            if (v.id_proyecto && !votacionPorProyecto.has(v.id_proyecto)) {
+            if (!votacionPorProyecto.has(v.id_proyecto)) {
                 votacionPorProyecto.set(v.id_proyecto, v);
-            }
-            const claveTitulo = normalizar(v.titulo_votacion);
-            if (claveTitulo && !votacionPorTitulo.has(claveTitulo)) {
-                votacionPorTitulo.set(claveTitulo, v);
             }
         }
 
         const todas = proyRes.rows.map((p) => {
-            const vot = votacionPorProyecto.get(p.id_proyecto) || votacionPorTitulo.get(normalizar(p.titulo)) || null;
-            const estadoEfectivo = (vot && vot.estado === 'Cerrada' && vot.resultado_final)
-                ? (
-                    normalizar(vot.resultado_final).includes('aprob')
-                        ? 'Aprobado'
-                        : normalizar(vot.resultado_final).includes('neg') || normalizar(vot.resultado_final).includes('archiv')
-                            ? 'Negado'
-                            : p.estado
-                )
-                : p.estado;
-
+            const vot = votacionPorProyecto.get(p.id_proyecto) || null;
             return {
                 ...p,
-                estado: estadoEfectivo,
                 radicado: p.codigo_radicado,
                 ponente: p.autor,
                 votacion: vot ? {
-                    id_votacion: vot.id_votacion,
                     votos_si: vot.votos_si,
                     votos_no: vot.votos_no,
                     votos_abs: vot.votos_abs,
                     ronda_numero: vot.ronda_numero || 1,
-                    resultado_final: vot.resultado_final || (vot.estado === 'Abierta' ? 'En Votación' : estadoEfectivo),
-                    mensaje_veredicto: vot.mensaje_veredicto || null
+                    resultado_final: vot.resultado_final || (vot.estado === 'Abierta' ? 'En Votación' : p.estado)
                 } : null
             };
         });
@@ -2089,7 +2059,6 @@ async function obtenerBalanceLegislativoHandler(req, res) {
         const cuadro_honor = Array.from(conteoAutores.values())
             .sort((a, b) => b.total_aprobadas - a.total_aprobadas || b.iniciativas_radicadas - a.iniciativas_radicadas || a.autor.localeCompare(b.autor, 'es'));
 
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.json({
             total_iniciativas: todas.length,
             total_aprobadas: aprobadas.length,
