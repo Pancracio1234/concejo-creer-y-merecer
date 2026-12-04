@@ -90,7 +90,7 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.3 
     }
 
     const res = await fetch(
-        `[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$){encodeURIComponent(apiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1394,7 +1394,7 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
     try {
         await asegurarTablaMociones(client);
         await client.query('BEGIN');
-        const { id_sesion, tipo_mocion } = req.body;
+        const { id_sesion, tipo_mocion, id_integrante: idIntegranteBody } = req.body;
 
         if (!id_sesion) {
             await client.query('ROLLBACK');
@@ -1404,7 +1404,7 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
         const tipoLimpio = (tipo_mocion || '').trim();
         if (!tipoLimpio || !MOCIONES_PERMITIDAS.includes(tipoLimpio)) {
             await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'Tipo de moción no válido.' });
+            return res.status(400).json({ error: 'Tipo de moción no válido. Solo se permite Moción de Réplica, Moción de Orden o Moción de Suficiente Ilustración.' });
         }
 
         await client.query(`
@@ -1416,17 +1416,31 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
         const { rol, usuario } = req.sesionActiva;
         const esAdmin = rol === 'admin';
 
-        const idIntegrante = esAdmin ? null : usuario.id_integrante;
+        let idIntegrante = esAdmin ? (idIntegranteBody ? parseInt(idIntegranteBody, 10) : null) : usuario.id_integrante;
         const idAdmin = esAdmin ? (usuario.id_admin || null) : null;
-        const nombreSolicitante = esAdmin
+        let nombreSolicitante = esAdmin
             ? (usuario.nombre_admin || 'Administrador')
             : usuario.nombre_completo;
-        const cargoSolicitante = esAdmin
+        let cargoSolicitante = esAdmin
             ? (usuario.cargo_admin || 'Mesa Directiva')
             : null;
-        const bancadaEtiqueta = esAdmin
+        let bancadaEtiqueta = esAdmin
             ? (usuario.cargo_admin || 'Mesa Directiva')
             : (usuario.bancada || 'Independientes');
+
+        if (esAdmin && idIntegrante) {
+            const concRes = await client.query(`
+                SELECT i.nombre_completo, COALESCE(b.nombre, 'Independientes') AS bancada
+                FROM integrantes i
+                LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
+                WHERE i.id_integrante = $1
+            `, [idIntegrante]);
+            if (concRes.rows.length > 0) {
+                nombreSolicitante = concRes.rows[0].nombre_completo;
+                cargoSolicitante = null;
+                bancadaEtiqueta = concRes.rows[0].bancada;
+            }
+        }
 
         const inserted = await client.query(`
             INSERT INTO mociones (
@@ -1522,6 +1536,9 @@ app.get('/api/proyectos', async (req, res) => {
                    p.visible_publico AS es_publico,
                    p.archivo_nombre,
                    p.archivo_tipo,
+                   p.archivo_contenido,
+                   p.archivo_contenido AS archivo_url,
+                   p.archivo_html,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_archivo,
                    uv.resultado_final AS resultado_votacion,
@@ -1565,6 +1582,7 @@ app.get('/api/proyectos/:id', async (req, res) => {
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_archivo,
                    p.archivo_contenido,
+                   p.archivo_contenido AS archivo_url,
                    p.archivo_contenido AS archivo_base64,
                    p.archivo_html,
                    p.fecha_radicacion
@@ -1654,6 +1672,8 @@ async function radicarProposicionAdminHandler(req, res) {
 
         res.status(201).json({
             ...inserted.rows[0],
+            archivo_url: inserted.rows[0].archivo_contenido,
+            es_publico: inserted.rows[0].visible_publico,
             proyecto: inserted.rows[0],
             codigo_radicado: inserted.rows[0].codigo_radicado
         });
@@ -1731,7 +1751,11 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             archivo_html || null
         ]);
 
-        res.status(201).json(inserted.rows[0]);
+        res.status(201).json({
+            ...inserted.rows[0],
+            archivo_url: inserted.rows[0].archivo_contenido,
+            es_publico: inserted.rows[0].visible_publico
+        });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1826,7 +1850,7 @@ app.get('/api/reporte/iniciativas-aprobadas', async (req, res) => {
         const aprobadas = todas.filter((p) => {
             const est = normalizar(p.estado);
             const resVot = normalizar(p.votacion?.resultado_final);
-            return est === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
+            return est === 'aprobado' || resVot === 'aprobado' || resVot === 'aprobada' || resVot === 'aceptada';
         });
 
         const conteoAutores = new Map();
@@ -1905,7 +1929,7 @@ Cumples DOS funciones principales:
   - Diferencia entre Proposición, Proyecto de Acuerdo, Ponencia y Constancia.
   - Funcionamiento de Comisiones Permanentes (Primera y Segunda), Plenaria, Mesa Directiva, Bancadas y Ley de Bancadas.
   - Reglas de votación nominal, mayorías y desempate en dos rondas.
-2. **Guía de la Plataforma:** Explicas cómo usar las 7 secciones (1. Quórum, 2. Documentos, 3. Mociones, 4. Uso de la Palabra, 5. Votación, 6. Comisiones, 7. Curules).
+2. **Guía de la Plataforma:** Explicas cómo usar las 6 secciones (1. Quórum, 2. Documentos, 3. Uso de la Palabra y Mociones, 4. Votación, 5. Comisiones, 6. Curules).
 
 Reglas de respuesta:
 - Ten en cuenta el historial reciente de la conversación si el usuario hace preguntas de seguimiento (ej. "¿para qué sirven?", "¿cuánto tiempo dura?", "dame un ejemplo").
@@ -1914,7 +1938,7 @@ Reglas de respuesta:
 `;
 
         const contextoHistorial = Array.isArray(historial) && historial.length > 0
-            ? historial.slice(-6).map(m => `${m.emisor === 'user' ? 'Usuario' : 'Asistente'}: ${m.texto}`).join('\n') + `\nUsuario: ${pregunta.trim()}`
+            ? historial.slice(-6).map(m => `${(m.emisor === 'user' || m.role === 'user') ? 'Usuario' : 'Asistente'}: ${m.texto || m.text || ''}`).join('\n') + `\nUsuario: ${pregunta.trim()}`
             : pregunta.trim();
 
         const textoRespuesta = await consultarGemini({
@@ -2042,6 +2066,8 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
 
         res.status(201).json({
             ...inserted.rows[0],
+            archivo_url: inserted.rows[0].archivo_contenido,
+            es_publico: inserted.rows[0].visible_publico,
             proyecto: inserted.rows[0],
             extraccion: datosIA
         });
@@ -2060,7 +2086,7 @@ app.post('/api/proyectos/desde-foto-ia', verificarAdmin, proposicionDesdeFotoIAH
 // =====================================================================
 async function evaluarYCerrarSiExpiro(votacion) {
     if (!votacion || votacion.estado !== 'Abierta') {
-        return { ...votacion, segundos_restantes: 0 };
+        return { ...votacion, ronda: votacion?.ronda_numero || 1, segundos_restantes: 0 };
     }
 
     const apertura = new Date(votacion.fecha_apertura).getTime();
@@ -2069,11 +2095,12 @@ async function evaluarYCerrarSiExpiro(votacion) {
     const restantes = Math.max(0, duracion - transcurridos);
 
     if (restantes > 0) {
-        return { ...votacion, segundos_restantes: restantes };
+        return { ...votacion, ronda: votacion.ronda_numero || 1, segundos_restantes: restantes };
     }
 
     const cerrada = await dictaminarYCerrarVotacion(votacion.id_votacion);
-    return { ...(cerrada || votacion), segundos_restantes: 0 };
+    const finalVot = cerrada || votacion;
+    return { ...finalVot, ronda: finalVot.ronda_numero || 1, segundos_restantes: 0 };
 }
 
 async function dictaminarYCerrarVotacion(id_votacion) {
@@ -2096,27 +2123,27 @@ async function dictaminarYCerrarVotacion(id_votacion) {
         const abs = votosRes.rows.filter(v => v.opcion === 'ABSTENCION').length;
         const ronda = parseInt(vot.ronda_numero, 10) || 1;
 
-        let resultado_final = 'RECHAZADA';
-        let mensaje_veredicto = `Resultado final: ${si} SÍ, ${no} NO, ${abs} Abstenciones. La iniciativa NO alcanzó mayoría y queda ARCHIVADA.`;
-        let nuevoEstadoProyecto = 'Archivado';
+        let resultado_final = 'RECHAZADO';
+        let mensaje_veredicto = `Resultado final: ${si} SÍ, ${no} NO, ${abs} Abstenciones. La iniciativa NO alcanzó mayoría y queda RECHAZADA.`;
+        let nuevoEstadoProyecto = 'Rechazado';
 
         if (si > no && si > abs) {
-            resultado_final = 'APROBADA';
-            mensaje_veredicto = `Resultado final: ${si} votos por el SÍ frente a ${no} por el NO (${abs} abstenciones). Proposición APROBADA por mayoría.`;
+            resultado_final = 'APROBADO';
+            mensaje_veredicto = `Resultado final: ${si} votos por el SÍ frente a ${no} por el NO (${abs} abstenciones). Iniciativa APROBADA por mayoría.`;
             nuevoEstadoProyecto = 'Aprobado';
         } else if (abs > si && abs > no) {
             resultado_final = 'ARCHIVADA_ABSTENCION';
-            mensaje_veredicto = `Resultado final: Prevaleció la ABSTENCIÓN (${abs} votos) sobre el SÍ (${si}) y el NO (${no}). La iniciativa queda ARCHIVADA.`;
-            nuevoEstadoProyecto = 'Archivado';
+            mensaje_veredicto = `Resultado final: Prevaleció la ABSTENCIÓN (${abs} votos) sobre el SÍ (${si}) y el NO (${no}). La iniciativa queda sin decisión.`;
+            nuevoEstadoProyecto = 'Rechazado';
         } else if (si === no) {
             if (ronda < 2) {
-                resultado_final = 'EMPATE_REPETIR';
+                resultado_final = 'EMPATE';
                 mensaje_veredicto = `EMPATE EN PRIMERA RONDA (${si} SÍ vs. ${no} NO, ${abs} abstenciones). De acuerdo con el reglamento, debe repetirse la votación.`;
-                nuevoEstadoProyecto = null;
+                nuevoEstadoProyecto = 'Empatado';
             } else {
-                resultado_final = 'ARCHIVADA_SEGUNDO_EMPATE';
-                mensaje_veredicto = `SEGUNDO EMPATE CONSECUTIVO (${si} SÍ vs. ${no} NO, ${abs} abstenciones). La iniciativa queda definitivamente ARCHIVADA.`;
-                nuevoEstadoProyecto = 'Archivado';
+                resultado_final = 'RECHAZADO';
+                mensaje_veredicto = `SEGUNDO EMPATE CONSECUTIVO (${si} SÍ vs. ${no} NO, ${abs} abstenciones). La iniciativa queda definitivamente RECHAZADA.`;
+                nuevoEstadoProyecto = 'Rechazado';
             }
         }
 
@@ -2150,8 +2177,19 @@ app.get('/api/votaciones', async (req, res) => {
     try {
         const { id_sesion } = req.query;
         const result = id_sesion
-            ? await pool.query('SELECT * FROM votaciones WHERE id_sesion = $1 OR id_sesion IS NULL ORDER BY id_votacion DESC', [id_sesion])
-            : await pool.query('SELECT * FROM votaciones ORDER BY id_votacion DESC');
+            ? await pool.query(`
+                SELECT v.*, p.codigo_radicado AS proyecto_codigo, p.tipo_documento AS proyecto_tipo
+                FROM votaciones v
+                LEFT JOIN proyectos p ON v.id_proyecto = p.id_proyecto
+                WHERE v.id_sesion = $1 OR v.id_sesion IS NULL
+                ORDER BY v.id_votacion DESC
+            `, [id_sesion])
+            : await pool.query(`
+                SELECT v.*, p.codigo_radicado AS proyecto_codigo, p.tipo_documento AS proyecto_tipo
+                FROM votaciones v
+                LEFT JOIN proyectos p ON v.id_proyecto = p.id_proyecto
+                ORDER BY v.id_votacion DESC
+            `);
 
         const procesadas = [];
         for (const v of result.rows) {
@@ -2165,10 +2203,10 @@ app.get('/api/votaciones', async (req, res) => {
 
 app.post('/api/votaciones', verificarAdmin, async (req, res) => {
     try {
-        const { id_sesion, id_proyecto, titulo, descripcion, ambito, duracion_seg } = req.body;
+        const { id_sesion, id_proyecto, titulo, descripcion, ambito, duracion_seg, duracion_segundos } = req.body;
         const proyId = id_proyecto ? parseInt(id_proyecto, 10) : null;
         const sesId = id_sesion ? parseInt(id_sesion, 10) : null;
-        const duracion = parseInt(duracion_seg, 10) || 120;
+        const duracion = parseInt(duracion_seg || duracion_segundos, 10) || 120;
         const ahoraISO = new Date().toISOString();
 
         const inserted = await pool.query(`
@@ -2182,14 +2220,14 @@ app.post('/api/votaciones', verificarAdmin, async (req, res) => {
             emitirEventoTiempoReal('proyectos');
         }
 
-        res.status(201).json({ ...inserted.rows[0], segundos_restantes: duracion });
+        res.status(201).json({ ...inserted.rows[0], ronda: 1, segundos_restantes: duracion });
         emitirEventoTiempoReal('votaciones');
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
-app.get('/api/votaciones/:id/votos', async (req, res) => {
+async function obtenerDetalleVotacionHandler(req, res) {
     try {
         const votRes = await pool.query(`
             SELECT v.*,
@@ -2226,11 +2264,31 @@ app.get('/api/votaciones/:id/votos', async (req, res) => {
             ORDER BY vo.id_integrante, vo.fecha_voto ASC
         `, [req.params.id]);
 
-        res.json({ votacion: votacionActualizada, votos: votosRes.rows });
+        const votos = votosRes.rows;
+        const si = votos.filter(v => v.opcion === 'SI').length;
+        const no = votos.filter(v => v.opcion === 'NO').length;
+        const abs = votos.filter(v => v.opcion === 'ABSTENCION').length;
+
+        res.json({
+            votacion: {
+                ...votacionActualizada,
+                ronda: votacionActualizada.ronda_numero || 1
+            },
+            votos,
+            conteo: {
+                SI: si,
+                NO: no,
+                ABSTENCION: abs,
+                TOTAL: votos.length
+            }
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
-});
+}
+
+app.get('/api/votaciones/:id/votos', obtenerDetalleVotacionHandler);
+app.get('/api/votaciones/:id/detalle', obtenerDetalleVotacionHandler);
 
 app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
     try {
@@ -2302,19 +2360,23 @@ app.put('/api/votaciones/:id/estado', verificarAdmin, async (req, res) => {
 
 app.post('/api/votaciones/:id/repetir', verificarAdmin, async (req, res) => {
     try {
+        const duracion = parseInt(req.body?.duracion_seg || req.body?.duracion_segundos, 10) || 120;
         await pool.query('DELETE FROM votos WHERE id_votacion = $1', [req.params.id]);
-        await pool.query(`
+        const updated = await pool.query(`
             UPDATE votaciones
             SET estado = 'Abierta',
-                ronda_numero = 2,
-                fecha_apertura = $1,
+                ronda_numero = COALESCE(ronda_numero, 1) + 1,
+                duracion_seg = $1,
+                fecha_apertura = $2,
                 fecha_cierre = NULL,
                 resultado_final = NULL,
                 mensaje_veredicto = NULL
-            WHERE id_votacion = $2
-        `, [new Date().toISOString(), req.params.id]);
+            WHERE id_votacion = $3
+            RETURNING *
+        `, [duracion, new Date().toISOString(), req.params.id]);
 
-        res.json({ ok: true });
+        const fila = updated.rows[0] || { id_votacion: parseInt(req.params.id, 10), ronda_numero: 2 };
+        res.json({ ok: true, ...fila, ronda: fila.ronda_numero || 2 });
         emitirEventoTiempoReal('votaciones');
     } catch (err) {
         res.status(500).json({ error: err.message });
