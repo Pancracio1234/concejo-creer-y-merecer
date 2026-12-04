@@ -138,11 +138,19 @@ function normalizar(texto) {
         .toLowerCase();
 }
 
+function parseEnteroPositivo(valor) {
+    if (valor === null || valor === undefined || valor === '') return null;
+    const num = parseInt(String(valor).trim(), 10);
+    return Number.isInteger(num) && num > 0 ? num : null;
+}
+
 function limpiarSesionConcejalEnMemoria(idIntegrante) {
-    const tokenAnterior = sesionPorConcejal.get(idIntegrante);
+    const idNum = parseEnteroPositivo(idIntegrante);
+    if (!idNum) return;
+    const tokenAnterior = sesionPorConcejal.get(idNum);
     if (tokenAnterior) {
         sesionesActivas.delete(tokenAnterior);
-        sesionPorConcejal.delete(idIntegrante);
+        sesionPorConcejal.delete(idNum);
     }
 }
 
@@ -553,7 +561,7 @@ function verificarConcejalOAdmin(req, res, next) {
 // =====================================================================
 app.post('/api/sesion/login', async (req, res) => {
     try {
-        const { rol, primer_nombre, primer_apellido, nombre_admin, cargo_admin, password } = req.body;
+        const { rol, primer_nombre, primer_apellido, nombre_admin, cargo_admin, password } = req.body || {};
 
         if (rol === 'admin') {
             if (!nombre_admin || !nombre_admin.trim()) {
@@ -748,7 +756,10 @@ app.post('/api/sesion/salir', async (req, res) => {
 
 app.post('/api/admin/liberar-sesion/:id_integrante', verificarAdmin, async (req, res) => {
     try {
-        const idInt = parseInt(req.params.id_integrante, 10);
+        const idInt = parseEnteroPositivo(req.params.id_integrante);
+        if (!idInt) {
+            return res.status(400).json({ error: 'ID de concejal no válido.' });
+        }
         limpiarSesionConcejalEnMemoria(idInt);
         await pool.query('UPDATE integrantes SET token_sesion_activa = NULL WHERE id_integrante = $1', [idInt]);
         res.json({ ok: true, mensaje: 'Sesión liberada correctamente.' });
@@ -840,7 +851,7 @@ app.put('/api/configuracion-visual', verificarAdmin, async (req, res) => {
             marca_agua_estilo,
             marca_agua_opacidad,
             marca_agua_tamano
-        } = req.body;
+        } = req.body || {};
 
         await pool.query(`
             INSERT INTO configuracion_visual (id, marca_agua_visible, marca_agua_estilo, marca_agua_opacidad, marca_agua_tamano)
@@ -932,14 +943,14 @@ app.get('/api/integrantes', async (req, res) => {
 
 app.post('/api/integrantes', verificarAdmin, async (req, res) => {
     try {
-        const { nombre_completo, id_bancada, id_comision, es_directiva } = req.body;
+        const { nombre_completo, id_bancada, id_comision, es_directiva } = req.body || {};
         if (!nombre_completo || !nombre_completo.trim()) {
             return res.status(400).json({ error: 'El nombre completo es obligatorio.' });
         }
 
         const nombreLimpio = nombre_completo.trim().replace(/\s+/g, ' ');
-        const comId = id_comision ? parseInt(id_comision, 10) : null;
-        const banId = id_bancada ? parseInt(id_bancada, 10) : 3;
+        const comId = parseEnteroPositivo(id_comision);
+        const banId = parseEnteroPositivo(id_bancada) || 3;
 
         const existe = await pool.query(
             'SELECT id_integrante FROM integrantes WHERE LOWER(TRIM(nombre_completo)) = LOWER($1)',
@@ -975,10 +986,17 @@ app.post('/api/integrantes', verificarAdmin, async (req, res) => {
 
 app.put('/api/integrantes/:id', verificarAdmin, async (req, res) => {
     try {
-        const { id } = req.params;
-        const { nombre_completo, id_bancada, id_comision, es_directiva } = req.body;
-        const comId = id_comision ? parseInt(id_comision, 10) : null;
-        const banId = id_bancada ? parseInt(id_bancada, 10) : 3;
+        const idInt = parseEnteroPositivo(req.params.id);
+        if (!idInt) {
+            return res.status(400).json({ error: 'ID de curul no válido.' });
+        }
+        const { nombre_completo, id_bancada, id_comision, es_directiva } = req.body || {};
+        if (!nombre_completo || !nombre_completo.trim()) {
+            return res.status(400).json({ error: 'El nombre completo es obligatorio.' });
+        }
+
+        const comId = parseEnteroPositivo(id_comision);
+        const banId = parseEnteroPositivo(id_bancada) || 3;
         const nombreLimpio = nombre_completo.trim().replace(/\s+/g, ' ');
 
         const updated = await pool.query(`
@@ -986,7 +1004,11 @@ app.put('/api/integrantes/:id', verificarAdmin, async (req, res) => {
             SET nombre_completo = $1, id_bancada = $2, id_comision = $3, es_directiva = $4, activo = TRUE
             WHERE id_integrante = $5
             RETURNING *
-        `, [nombreLimpio, banId, comId, Boolean(es_directiva), id]);
+        `, [nombreLimpio, banId, comId, Boolean(es_directiva), idInt]);
+
+        if (updated.rows.length === 0) {
+            return res.status(404).json({ error: 'Curul no encontrada.' });
+        }
 
         await pool.query(`
             INSERT INTO asistencias (id_sesion, id_integrante, estado)
@@ -994,7 +1016,7 @@ app.put('/api/integrantes/:id', verificarAdmin, async (req, res) => {
             FROM sesiones s
             WHERE s.id_comision IS NULL OR s.id_comision = $2
             ON CONFLICT (id_sesion, id_integrante) DO NOTHING
-        `, [id, comId]);
+        `, [idInt, comId]);
 
         res.json(updated.rows[0]);
         emitirEventoTiempoReal('integrantes');
@@ -1006,7 +1028,10 @@ app.put('/api/integrantes/:id', verificarAdmin, async (req, res) => {
 
 app.delete('/api/integrantes/:id', verificarAdmin, async (req, res) => {
     try {
-        const idInt = parseInt(req.params.id, 10);
+        const idInt = parseEnteroPositivo(req.params.id);
+        if (!idInt) {
+            return res.status(400).json({ error: 'ID de curul no válido.' });
+        }
         limpiarSesionConcejalEnMemoria(idInt);
         await pool.query('DELETE FROM integrantes WHERE id_integrante = $1', [idInt]);
         res.json({ ok: true });
@@ -1033,8 +1058,13 @@ app.post('/api/sesiones', verificarAdmin, async (req, res) => {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        const { titulo, tipo_sesion, id_comision } = req.body;
-        const comId = id_comision ? parseInt(id_comision, 10) : null;
+        const { titulo, tipo_sesion, id_comision } = req.body || {};
+        if (!titulo || !titulo.trim()) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'El título de la sesión es obligatorio.' });
+        }
+
+        const comId = parseEnteroPositivo(id_comision);
 
         await asegurarCurulesYAsistencias(client);
 
@@ -1071,7 +1101,11 @@ app.post('/api/sesiones', verificarAdmin, async (req, res) => {
 
 app.delete('/api/sesiones/:id', verificarAdmin, async (req, res) => {
     try {
-        await pool.query('DELETE FROM sesiones WHERE id_sesion = $1', [req.params.id]);
+        const idSes = parseEnteroPositivo(req.params.id);
+        if (!idSes) {
+            return res.status(400).json({ error: 'ID de sesión no válido.' });
+        }
+        await pool.query('DELETE FROM sesiones WHERE id_sesion = $1', [idSes]);
         res.json({ ok: true });
         emitirEventoTiempoReal('sesiones');
     } catch (err) {
@@ -1081,6 +1115,11 @@ app.delete('/api/sesiones/:id', verificarAdmin, async (req, res) => {
 
 app.get('/api/asistencias/:id_sesion', async (req, res) => {
     try {
+        const idSes = parseEnteroPositivo(req.params.id_sesion);
+        if (!idSes) {
+            return res.status(400).json({ error: 'ID de sesión no válido.' });
+        }
+
         await asegurarCurulesYAsistencias(pool);
 
         const result = await pool.query(`
@@ -1103,7 +1142,7 @@ app.get('/api/asistencias/:id_sesion', async (req, res) => {
             LEFT JOIN comisiones c ON i.id_comision = c.id_comision
             WHERE a.id_sesion = $1 AND COALESCE(i.activo, TRUE) = TRUE
             ORDER BY a.id_integrante, a.id_asistencia ASC
-        `, [req.params.id_sesion]);
+        `, [idSes]);
 
         const ordenados = result.rows.sort((a, b) => {
             if (a.es_directiva !== b.es_directiva) return b.es_directiva ? 1 : -1;
@@ -1118,10 +1157,17 @@ app.get('/api/asistencias/:id_sesion', async (req, res) => {
 
 app.put('/api/asistencias/:id_asistencia', verificarAdmin, async (req, res) => {
     try {
-        const { estado } = req.body;
+        const idAsis = parseEnteroPositivo(req.params.id_asistencia);
+        if (!idAsis) {
+            return res.status(400).json({ error: 'ID de asistencia no válido.' });
+        }
+        const { estado } = req.body || {};
+        if (!estado) {
+            return res.status(400).json({ error: 'Debe indicar el estado de asistencia.' });
+        }
         const updated = await pool.query(
             'UPDATE asistencias SET estado = $1, hora_registro = NOW() WHERE id_asistencia = $2 RETURNING id_asistencia, estado',
-            [estado, req.params.id_asistencia]
+            [estado, idAsis]
         );
         res.json(updated.rows[0] || { ok: true });
         emitirEventoTiempoReal('asistencias');
@@ -1132,9 +1178,13 @@ app.put('/api/asistencias/:id_asistencia', verificarAdmin, async (req, res) => {
 
 app.put('/api/asistencias/sesion/:id_sesion/todos-presentes', verificarAdmin, async (req, res) => {
     try {
+        const idSes = parseEnteroPositivo(req.params.id_sesion);
+        if (!idSes) {
+            return res.status(400).json({ error: 'ID de sesión no válido.' });
+        }
         await pool.query(
             "UPDATE asistencias SET estado = 'Presente', hora_registro = NOW() WHERE id_sesion = $1",
-            [req.params.id_sesion]
+            [idSes]
         );
         res.json({ ok: true });
         emitirEventoTiempoReal('asistencias');
@@ -1148,6 +1198,11 @@ app.put('/api/asistencias/sesion/:id_sesion/todos-presentes', verificarAdmin, as
 // =====================================================================
 app.get('/api/intervenciones/:id_sesion', async (req, res) => {
     try {
+        const idSes = parseEnteroPositivo(req.params.id_sesion);
+        if (!idSes) {
+            return res.status(400).json({ error: 'ID de sesión no válido.' });
+        }
+
         const result = await pool.query(`
             SELECT DISTINCT ON (iv.id_intervencion)
                    iv.id_intervencion, iv.id_sesion, iv.id_integrante, iv.orden_turno,
@@ -1166,7 +1221,7 @@ app.get('/api/intervenciones/:id_sesion', async (req, res) => {
             LEFT JOIN comisiones c ON i.id_comision = c.id_comision
             WHERE iv.id_sesion = $1
             ORDER BY iv.id_intervencion ASC
-        `, [req.params.id_sesion]);
+        `, [idSes]);
 
         const ordenados = result.rows
             .sort((a, b) => a.orden_turno - b.orden_turno || a.id_intervencion - b.id_intervencion)
@@ -1183,18 +1238,19 @@ app.get('/api/intervenciones/:id_sesion', async (req, res) => {
 
 app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) => {
     const id_integrante = req.concejal.id_integrante;
-    const llaveBloqueo = `${req.body.id_sesion}-${id_integrante}`;
+    const idSes = parseEnteroPositivo(req.body?.id_sesion);
+    if (!idSes) {
+        return res.status(400).json({ error: 'No hay ninguna sesión activa seleccionada.' });
+    }
 
+    const llaveBloqueo = `${idSes}-${id_integrante}`;
     if (solicitudesEnProceso.has(llaveBloqueo)) {
         return res.status(429).json({ error: 'Ya se está procesando tu solicitud de turno.' });
     }
     solicitudesEnProceso.add(llaveBloqueo);
 
     try {
-        const { id_sesion, tipo_intervencion, motivo_detalle } = req.body;
-        if (!id_sesion) {
-            return res.status(400).json({ error: 'No hay ninguna sesión activa seleccionada.' });
-        }
+        const { tipo_intervencion, motivo_detalle } = req.body || {};
         if (!tipo_intervencion || !tipo_intervencion.trim()) {
             return res.status(400).json({ error: 'Debe seleccionar el motivo de su intervención.' });
         }
@@ -1204,7 +1260,7 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
             FROM intervenciones
             WHERE id_sesion = $1 AND id_integrante = $2
               AND LOWER(COALESCE(estado, '')) NOT IN ('finalizada', 'cancelada')
-        `, [id_sesion, id_integrante]);
+        `, [idSes, id_integrante]);
 
         if (existente.rows.length > 0) {
             return res.status(400).json({
@@ -1219,7 +1275,7 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
 
         const maxRes = await pool.query(
             'SELECT COALESCE(MAX(orden_turno), 0) + 1 AS siguiente FROM intervenciones WHERE id_sesion = $1',
-            [id_sesion]
+            [idSes]
         );
         const siguienteTurno = maxRes.rows[0].siguiente;
 
@@ -1228,7 +1284,7 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
             VALUES ($1, $2, $3, $4, $5, $6, 'Pendiente')
             RETURNING *
         `, [
-            id_sesion,
+            idSes,
             id_integrante,
             siguienteTurno,
             tipo_intervencion.trim(),
@@ -1238,7 +1294,7 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
 
         const activosRes = await pool.query(
             'SELECT COUNT(*)::int AS pos FROM intervenciones WHERE id_sesion = $1 AND id_intervencion <= $2',
-            [id_sesion, inserted.rows[0].id_intervencion]
+            [idSes, inserted.rows[0].id_intervencion]
         );
 
         res.status(201).json({ turno: activosRes.rows[0].pos, intervencion: inserted.rows[0] });
@@ -1255,12 +1311,15 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
 
 app.delete('/api/intervenciones/solicitar/:id', verificarConcejal, async (req, res) => {
     try {
-        const { id } = req.params;
+        const idIntv = parseEnteroPositivo(req.params.id);
+        if (!idIntv) {
+            return res.status(400).json({ error: 'ID de turno no válido.' });
+        }
         const id_integrante = req.concejal.id_integrante;
 
         const check = await pool.query(
             'SELECT * FROM intervenciones WHERE id_intervencion = $1 AND id_integrante = $2',
-            [id, id_integrante]
+            [idIntv, id_integrante]
         );
         if (check.rows.length === 0) {
             return res.status(404).json({ error: 'Turno no encontrado o no pertenece a su curul.' });
@@ -1269,7 +1328,7 @@ app.delete('/api/intervenciones/solicitar/:id', verificarConcejal, async (req, r
             return res.status(400).json({ error: 'Solo se pueden cancelar turnos que aún estén pendientes.' });
         }
 
-        await pool.query('DELETE FROM intervenciones WHERE id_intervencion = $1', [id]);
+        await pool.query('DELETE FROM intervenciones WHERE id_intervencion = $1', [idIntv]);
         res.json({ ok: true });
         emitirEventoTiempoReal('intervenciones');
     } catch (err) {
@@ -1279,10 +1338,17 @@ app.delete('/api/intervenciones/solicitar/:id', verificarConcejal, async (req, r
 
 app.post('/api/intervenciones', verificarAdmin, async (req, res) => {
     try {
-        const { id_sesion, id_integrante, tipo_intervencion, tiempo_asignado_seg, motivo_detalle } = req.body;
+        const { id_sesion, id_integrante, tipo_intervencion, tiempo_asignado_seg, motivo_detalle } = req.body || {};
+        const idSes = parseEnteroPositivo(id_sesion);
+        const idInt = parseEnteroPositivo(id_integrante);
+
+        if (!idSes || !idInt) {
+            return res.status(400).json({ error: 'Debe seleccionar una sesión y un concejal válidos.' });
+        }
+
         const maxRes = await pool.query(
             'SELECT COALESCE(MAX(orden_turno), 0) + 1 AS siguiente FROM intervenciones WHERE id_sesion = $1',
-            [id_sesion]
+            [idSes]
         );
         const siguienteTurno = maxRes.rows[0].siguiente;
 
@@ -1291,8 +1357,8 @@ app.post('/api/intervenciones', verificarAdmin, async (req, res) => {
             VALUES ($1, $2, $3, $4, $5, $6, 'Pendiente')
             RETURNING *
         `, [
-            id_sesion,
-            id_integrante,
+            idSes,
+            idInt,
             siguienteTurno,
             (tipo_intervencion || 'Presentar Proposición').trim(),
             motivo_detalle || null,
@@ -1311,10 +1377,14 @@ app.post('/api/intervenciones', verificarAdmin, async (req, res) => {
 
 app.put('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
     try {
-        const { tiempo_usado_seg, estado } = req.body;
+        const idIntv = parseEnteroPositivo(req.params.id);
+        if (!idIntv) {
+            return res.status(400).json({ error: 'ID de intervención no válido.' });
+        }
+        const { tiempo_usado_seg, estado } = req.body || {};
         await pool.query(
             'UPDATE intervenciones SET tiempo_usado_seg = $1, estado = $2 WHERE id_intervencion = $3',
-            [tiempo_usado_seg || 0, estado || 'En Curso', req.params.id]
+            [tiempo_usado_seg || 0, estado || 'En Curso', idIntv]
         );
         res.json({ ok: true });
         emitirEventoTiempoReal('intervenciones');
@@ -1325,7 +1395,11 @@ app.put('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
 
 app.delete('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
     try {
-        await pool.query('DELETE FROM intervenciones WHERE id_intervencion = $1', [req.params.id]);
+        const idIntv = parseEnteroPositivo(req.params.id);
+        if (!idIntv) {
+            return res.status(400).json({ error: 'ID de intervención no válido.' });
+        }
+        await pool.query('DELETE FROM intervenciones WHERE id_intervencion = $1', [idIntv]);
         res.json({ ok: true });
         emitirEventoTiempoReal('intervenciones');
     } catch (err) {
@@ -1344,6 +1418,11 @@ const MOCIONES_PERMITIDAS = [
 
 app.get('/api/mociones/:id_sesion', async (req, res) => {
     try {
+        const idSes = parseEnteroPositivo(req.params.id_sesion);
+        if (!idSes) {
+            return res.status(400).json({ error: 'ID de sesión no válido.' });
+        }
+
         await asegurarTablaMociones(pool);
 
         const existeTablaAdmins = await pool.query(`
@@ -1398,7 +1477,7 @@ app.get('/api/mociones/:id_sesion', async (req, res) => {
                 ORDER BY m.id_mocion DESC
             `;
 
-        const result = await pool.query(sql, [req.params.id_sesion]);
+        const result = await pool.query(sql, [idSes]);
         res.json(result.rows);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1410,9 +1489,10 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
     try {
         await asegurarTablaMociones(client);
         await client.query('BEGIN');
-        const { id_sesion, tipo_mocion, id_integrante: idIntegranteBody } = req.body;
+        const { id_sesion, tipo_mocion, id_integrante: idIntegranteBody } = req.body || {};
+        const idSes = parseEnteroPositivo(id_sesion);
 
-        if (!id_sesion) {
+        if (!idSes) {
             await client.query('ROLLBACK');
             return res.status(400).json({ error: 'No hay ninguna sesión activa seleccionada.' });
         }
@@ -1427,12 +1507,12 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
             UPDATE intervenciones
             SET estado = 'En Espera'
             WHERE id_sesion = $1 AND estado = 'En Curso'
-        `, [id_sesion]);
+        `, [idSes]);
 
         const { rol, usuario } = req.sesionActiva;
         const esAdmin = rol === 'admin';
 
-        let idIntegrante = esAdmin ? (idIntegranteBody ? parseInt(idIntegranteBody, 10) : null) : usuario.id_integrante;
+        let idIntegrante = esAdmin ? parseEnteroPositivo(idIntegranteBody) : usuario.id_integrante;
         const idAdmin = esAdmin ? (usuario.id_admin || null) : null;
         let nombreSolicitante = esAdmin
             ? (usuario.nombre_admin || 'Administrador')
@@ -1465,7 +1545,7 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
             )
             VALUES ($1, $2, $3, $4, $5, $6, 'Activa')
             RETURNING *
-        `, [id_sesion, idIntegrante, idAdmin, nombreSolicitante, cargoSolicitante, tipoLimpio]);
+        `, [idSes, idIntegrante, idAdmin, nombreSolicitante, cargoSolicitante, tipoLimpio]);
 
         await client.query('COMMIT');
 
@@ -1491,13 +1571,17 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
 
 app.put('/api/mociones/:id/atender', verificarAdmin, async (req, res) => {
     try {
+        const idMoc = parseEnteroPositivo(req.params.id);
+        if (!idMoc) {
+            return res.status(400).json({ error: 'ID de moción no válido.' });
+        }
         await asegurarTablaMociones(pool);
         const updated = await pool.query(`
             UPDATE mociones
             SET estado = 'Atendida', atendida_en = NOW()
             WHERE id_mocion = $1
             RETURNING *
-        `, [req.params.id]);
+        `, [idMoc]);
 
         if (updated.rows.length === 0) {
             return res.status(404).json({ error: 'Moción no encontrada.' });
@@ -1512,10 +1596,14 @@ app.put('/api/mociones/:id/atender', verificarAdmin, async (req, res) => {
 
 app.delete('/api/mociones/:id', verificarAdmin, async (req, res) => {
     try {
+        const idMoc = parseEnteroPositivo(req.params.id);
+        if (!idMoc) {
+            return res.status(400).json({ error: 'ID de moción no válido.' });
+        }
         await asegurarTablaMociones(pool);
         const deleted = await pool.query(
             'DELETE FROM mociones WHERE id_mocion = $1 RETURNING id_mocion, estado',
-            [req.params.id]
+            [idMoc]
         );
 
         if (deleted.rows.length === 0) {
@@ -1582,6 +1670,10 @@ app.get('/api/proyectos', async (req, res) => {
 
 app.get('/api/proyectos/:id', async (req, res) => {
     try {
+        const idProy = parseEnteroPositivo(req.params.id);
+        if (!idProy) {
+            return res.status(400).json({ error: 'ID de proposición no válido.' });
+        }
         const sesion = obtenerUsuarioOpcional(req);
         const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
 
@@ -1607,7 +1699,7 @@ app.get('/api/proyectos/:id', async (req, res) => {
             LEFT JOIN integrantes i ON p.id_autor = i.id_integrante
             LEFT JOIN comisiones c ON p.id_comision_asignada = c.id_comision
             WHERE p.id_proyecto = $1
-        `, [req.params.id]);
+        `, [idProy]);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ error: 'Proposición no encontrada.' });
@@ -1640,14 +1732,14 @@ async function radicarProposicionAdminHandler(req, res) {
             id_comision,
             visible_publico,
             es_publico
-        } = req.body;
+        } = req.body || {};
 
         if (!titulo || !titulo.trim()) {
             return res.status(400).json({ error: 'El título de la proposición es obligatorio.' });
         }
 
         let nombreAutor = (autor && autor.trim()) ? autor.trim() : (req.admin?.nombre_admin || 'Mesa Directiva');
-        const autorId = id_autor ? parseInt(id_autor, 10) : null;
+        const autorId = parseEnteroPositivo(id_autor);
         if (autorId) {
             const auRes = await pool.query('SELECT nombre_completo FROM integrantes WHERE id_integrante = $1', [autorId]);
             if (auRes.rows.length > 0) nombreAutor = auRes.rows[0].nombre_completo;
@@ -1655,7 +1747,7 @@ async function radicarProposicionAdminHandler(req, res) {
 
         const codigoInterno = await generarCodigoInterno('Proposición');
         const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
-        const comId = rawCom ? parseInt(rawCom, 10) : null;
+        const comId = parseEnteroPositivo(rawCom);
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
         const archivo = extraerArchivoDesdeBody(req.body);
@@ -1715,7 +1807,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             autor,
             visible_publico,
             es_publico
-        } = req.body;
+        } = req.body || {};
 
         if (!titulo || !titulo.trim()) {
             return res.status(400).json({ error: 'El título de la proposición o documento es obligatorio.' });
@@ -1723,7 +1815,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
 
         let nombreAutor = (autor && autor.trim()) ? autor.trim() : 'Mesa Directiva';
         const rawAutorId = id_autor !== undefined ? id_autor : id_integrante_autor;
-        const autorId = rawAutorId ? parseInt(rawAutorId, 10) : null;
+        const autorId = parseEnteroPositivo(rawAutorId);
         if (autorId) {
             const auRes = await pool.query('SELECT nombre_completo FROM integrantes WHERE id_integrante = $1', [autorId]);
             if (auRes.rows.length > 0) nombreAutor = auRes.rows[0].nombre_completo;
@@ -1735,7 +1827,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             : await generarCodigoInterno(tipoDoc);
 
         const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
-        const comId = rawCom ? parseInt(rawCom, 10) : null;
+        const comId = parseEnteroPositivo(rawCom);
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
         const archivo = extraerArchivoDesdeBody(req.body);
@@ -1779,7 +1871,11 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
 
 app.put('/api/proyectos/:id/estado', verificarAdmin, async (req, res) => {
     try {
-        await pool.query('UPDATE proyectos SET estado = $1 WHERE id_proyecto = $2', [req.body.estado, req.params.id]);
+        const idProy = parseEnteroPositivo(req.params.id);
+        if (!idProy) {
+            return res.status(400).json({ error: 'ID de proposición no válido.' });
+        }
+        await pool.query('UPDATE proyectos SET estado = $1 WHERE id_proyecto = $2', [req.body?.estado, idProy]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
@@ -1789,9 +1885,13 @@ app.put('/api/proyectos/:id/estado', verificarAdmin, async (req, res) => {
 
 app.put('/api/proyectos/:id/visibilidad', verificarAdmin, async (req, res) => {
     try {
-        const rawVis = req.body.visible_publico !== undefined ? req.body.visible_publico : req.body.es_publico;
+        const idProy = parseEnteroPositivo(req.params.id);
+        if (!idProy) {
+            return res.status(400).json({ error: 'ID de proposición no válido.' });
+        }
+        const rawVis = req.body?.visible_publico !== undefined ? req.body.visible_publico : req.body?.es_publico;
         const esPublico = Boolean(rawVis);
-        await pool.query('UPDATE proyectos SET visible_publico = $1 WHERE id_proyecto = $2', [esPublico, req.params.id]);
+        await pool.query('UPDATE proyectos SET visible_publico = $1 WHERE id_proyecto = $2', [esPublico, idProy]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
@@ -1801,7 +1901,11 @@ app.put('/api/proyectos/:id/visibilidad', verificarAdmin, async (req, res) => {
 
 app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
     try {
-        await pool.query('DELETE FROM proyectos WHERE id_proyecto = $1', [req.params.id]);
+        const idProy = parseEnteroPositivo(req.params.id);
+        if (!idProy) {
+            return res.status(400).json({ error: 'ID de proposición no válido.' });
+        }
+        await pool.query('DELETE FROM proyectos WHERE id_proyecto = $1', [idProy]);
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
@@ -2009,7 +2113,7 @@ async function proposicionDesdeFotoIAHandler(req, res) {
             id_comision,
             visible_publico,
             es_publico
-        } = req.body;
+        } = req.body || {};
 
         if (!imagen_base64 || typeof imagen_base64 !== 'string') {
             return res.status(400).json({ error: 'Debe enviar una foto o imagen de la proposición.' });
@@ -2076,7 +2180,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin bloques de markdown ni text
 
         const codigoInterno = await generarCodigoInterno('Proposición');
         const rawCom = id_comision_asignada !== undefined ? id_comision_asignada : id_comision;
-        const comId = rawCom ? parseInt(rawCom, 10) : null;
+        const comId = parseEnteroPositivo(rawCom);
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
         const dataUrlFinal = imagen_base64.startsWith('data:') ? imagen_base64 : `data:${mimeFinal};base64,${base64Limpio}`;
@@ -2141,7 +2245,9 @@ async function evaluarYCerrarSiExpiro(votacion) {
 }
 
 async function dictaminarYCerrarVotacion(id_votacion) {
-    const idNum = parseInt(id_votacion, 10);
+    const idNum = parseEnteroPositivo(id_votacion);
+    if (!idNum) return null;
+
     if (cierresEnProceso.has(idNum)) {
         const yaCerrada = await pool.query('SELECT * FROM votaciones WHERE id_votacion = $1', [idNum]);
         return yaCerrada.rows[0] || null;
@@ -2216,8 +2322,8 @@ async function dictaminarYCerrarVotacion(id_votacion) {
 
 app.get('/api/votaciones', async (req, res) => {
     try {
-        const { id_sesion } = req.query;
-        const result = id_sesion
+        const idSes = parseEnteroPositivo(req.query.id_sesion);
+        const result = idSes
             ? await pool.query(`
                 SELECT v.*,
                        p.codigo_radicado,
@@ -2228,7 +2334,7 @@ app.get('/api/votaciones', async (req, res) => {
                 LEFT JOIN proyectos p ON v.id_proyecto = p.id_proyecto
                 WHERE v.id_sesion = $1 OR v.id_sesion IS NULL
                 ORDER BY v.id_votacion DESC
-            `, [id_sesion])
+            `, [idSes])
             : await pool.query(`
                 SELECT v.*,
                        p.codigo_radicado,
@@ -2252,9 +2358,9 @@ app.get('/api/votaciones', async (req, res) => {
 
 app.post('/api/votaciones', verificarAdmin, async (req, res) => {
     try {
-        const { id_sesion, id_proyecto, titulo, asunto, descripcion, ambito, duracion_seg, duracion_segundos } = req.body;
-        const proyId = id_proyecto ? parseInt(id_proyecto, 10) : null;
-        const sesId = id_sesion ? parseInt(id_sesion, 10) : null;
+        const { id_sesion, id_proyecto, titulo, asunto, descripcion, ambito, duracion_seg, duracion_segundos } = req.body || {};
+        const proyId = parseEnteroPositivo(id_proyecto);
+        const sesId = parseEnteroPositivo(id_sesion);
         const duracion = parseInt(duracion_seg || duracion_segundos, 10) || 120;
 
         let tituloFinal = (titulo || asunto || '').toString().trim();
@@ -2290,6 +2396,11 @@ app.post('/api/votaciones', verificarAdmin, async (req, res) => {
 
 async function obtenerDetalleVotacionHandler(req, res) {
     try {
+        const idVot = parseEnteroPositivo(req.params.id);
+        if (!idVot) {
+            return res.status(400).json({ error: 'ID de votación no válido.' });
+        }
+
         const votRes = await pool.query(`
             SELECT v.*,
                    p.codigo_radicado,
@@ -2299,7 +2410,7 @@ async function obtenerDetalleVotacionHandler(req, res) {
             FROM votaciones v
             LEFT JOIN proyectos p ON v.id_proyecto = p.id_proyecto
             WHERE v.id_votacion = $1
-        `, [req.params.id]);
+        `, [idVot]);
 
         if (votRes.rows.length === 0) {
             return res.status(404).json({ error: 'Votación no encontrada.' });
@@ -2325,7 +2436,7 @@ async function obtenerDetalleVotacionHandler(req, res) {
             LEFT JOIN comisiones c ON i.id_comision = c.id_comision
             WHERE vo.id_votacion = $1
             ORDER BY vo.id_integrante, vo.fecha_voto ASC
-        `, [req.params.id]);
+        `, [idVot]);
 
         const votos = votosRes.rows;
         const si = votos.filter(v => v.opcion === 'SI').length;
@@ -2361,8 +2472,8 @@ app.get('/api/votaciones/:id/detalle', obtenerDetalleVotacionHandler);
 
 app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
     try {
-        const idVot = parseInt(req.params.id, 10);
-        if (!idVot || isNaN(idVot)) {
+        const idVot = parseEnteroPositivo(req.params.id);
+        if (!idVot) {
             return res.status(400).json({ error: 'No hay ninguna votación activa seleccionada.' });
         }
 
@@ -2420,15 +2531,19 @@ app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
 
 app.put('/api/votaciones/:id/estado', verificarAdmin, async (req, res) => {
     try {
-        const { estado } = req.body;
+        const idVot = parseEnteroPositivo(req.params.id);
+        if (!idVot) {
+            return res.status(400).json({ error: 'ID de votación no válido.' });
+        }
+        const { estado } = req.body || {};
         if (estado === 'Cerrada') {
-            await dictaminarYCerrarVotacion(req.params.id);
+            await dictaminarYCerrarVotacion(idVot);
         } else {
             await pool.query(`
                 UPDATE votaciones
                 SET estado = 'Abierta', fecha_apertura = $1, fecha_cierre = NULL, resultado_final = NULL, mensaje_veredicto = NULL
                 WHERE id_votacion = $2
-            `, [new Date().toISOString(), req.params.id]);
+            `, [new Date().toISOString(), idVot]);
             emitirEventoTiempoReal('votaciones');
         }
         res.json({ ok: true });
@@ -2439,8 +2554,12 @@ app.put('/api/votaciones/:id/estado', verificarAdmin, async (req, res) => {
 
 app.post('/api/votaciones/:id/repetir', verificarAdmin, async (req, res) => {
     try {
+        const idVot = parseEnteroPositivo(req.params.id);
+        if (!idVot) {
+            return res.status(400).json({ error: 'ID de votación no válido.' });
+        }
         const duracion = parseInt(req.body?.duracion_seg || req.body?.duracion_segundos, 10) || 120;
-        await pool.query('DELETE FROM votos WHERE id_votacion = $1', [req.params.id]);
+        await pool.query('DELETE FROM votos WHERE id_votacion = $1', [idVot]);
         const updated = await pool.query(`
             UPDATE votaciones
             SET estado = 'Abierta',
@@ -2452,9 +2571,9 @@ app.post('/api/votaciones/:id/repetir', verificarAdmin, async (req, res) => {
                 mensaje_veredicto = NULL
             WHERE id_votacion = $3
             RETURNING *
-        `, [duracion, new Date().toISOString(), req.params.id]);
+        `, [duracion, new Date().toISOString(), idVot]);
 
-        const fila = updated.rows[0] || { id_votacion: parseInt(req.params.id, 10), ronda_numero: 2 };
+        const fila = updated.rows[0] || { id_votacion: idVot, ronda_numero: 2 };
         res.json({ ok: true, ...fila, ronda: fila.ronda_numero || 2 });
         emitirEventoTiempoReal('votaciones');
     } catch (err) {
@@ -2464,7 +2583,11 @@ app.post('/api/votaciones/:id/repetir', verificarAdmin, async (req, res) => {
 
 app.delete('/api/votaciones/:id', verificarAdmin, async (req, res) => {
     try {
-        await pool.query('DELETE FROM votaciones WHERE id_votacion = $1', [req.params.id]);
+        const idVot = parseEnteroPositivo(req.params.id);
+        if (!idVot) {
+            return res.status(400).json({ error: 'ID de votación no válido.' });
+        }
+        await pool.query('DELETE FROM votaciones WHERE id_votacion = $1', [idVot]);
         res.json({ ok: true });
         emitirEventoTiempoReal('votaciones');
     } catch (err) {
