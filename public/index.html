@@ -2808,7 +2808,7 @@
                         <tr class="hover:bg-white/[0.05] transition">
                             <td class="p-3 md:p-4 whitespace-nowrap">
                                 <span class="text-white">H.C. ${escapeHTML(i.nombre_completo)}</span>
-                                ${i.es_directiva ? '<span class="ml-2 bg-[#f3cf7a] text-slate-950 text-[10px] px-2 py-0.5 rounded">MESA (P)</span>' : ''}
+                                ${i.es_directiva ? '<span class="ml-2 bg-[#f3cf7a] text-slate-950 text-[10px] px-2 py-0.5 rounded">Ponente</span>' : ''}
                             </td>
                             <td class="p-3 md:p-4 whitespace-nowrap">
                                 <select onchange="recolocarIntegrante(${i.id_integrante}, 'bancada', this.value)" class="border rounded-xl px-3 py-1.5 text-xs ${
@@ -2852,7 +2852,7 @@
                             <td class="p-3 md:p-4 whitespace-nowrap"><span class="text-white">H.C. ${escapeHTML(i.nombre_completo)}</span></td>
                             <td class="p-3 md:p-4 whitespace-nowrap">${escapeHTML(i.bancada)}</td>
                             <td class="p-3 md:p-4 text-slate-200 text-xs whitespace-nowrap">${escapeHTML(i.comision)}</td>
-                            <td class="p-3 md:p-4 text-center whitespace-nowrap">${i.es_directiva ? 'MESA (P)' : '—'}</td>
+                            <td class="p-3 md:p-4 text-center whitespace-nowrap">${i.es_directiva ? 'Ponente' : '—'}</td>
                             <td class="p-3 md:p-4 text-center whitespace-nowrap">${estadoDispositivoHtml}</td>
                         </tr>
                     `;
@@ -3156,7 +3156,7 @@
                                     <div>
                                         <p class="text-sm text-white leading-snug">
                                             H.C. ${escapeHTML(m.nombre_completo)}
-                                            ${m.es_directiva ? '<span class="ml-1.5 bg-[#f3cf7a] text-slate-950 text-[9px] uppercase px-1.5 py-0.5 rounded">Mesa (P)</span>' : ''}
+                                            ${m.es_directiva ? '<span class="ml-1.5 bg-[#f3cf7a] text-slate-950 text-[9px] uppercase px-1.5 py-0.5 rounded">Ponente</span>' : ''}
                                         </p>
                                         <span class="inline-block mt-1 text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-white/10 text-slate-300 border border-white/15">
                                             Comisión ${escapeHTML(m.comision)}
