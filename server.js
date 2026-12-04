@@ -1197,9 +1197,8 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
 
         const tipoNorm = normalizar(tipo_intervencion);
         let tiempoSeg = 180;
-        if (tipoNorm.includes('vocero')) tiempoSeg = 300;
-        else if (tipoNorm.includes('replica')) tiempoSeg = 120;
-        else if (tipoNorm.includes('mocion')) tiempoSeg = 60;
+        if (tipoNorm.includes('mocion')) tiempoSeg = 60;
+        else if (tipoNorm.includes('proposicion')) tiempoSeg = 180;
 
         const maxRes = await pool.query(
             'SELECT COALESCE(MAX(orden_turno), 0) + 1 AS siguiente FROM intervenciones WHERE id_sesion = $1',
@@ -1278,7 +1277,7 @@ app.post('/api/intervenciones', verificarAdmin, async (req, res) => {
             id_sesion,
             id_integrante,
             siguienteTurno,
-            (tipo_intervencion || 'Ordinaria').trim(),
+            (tipo_intervencion || 'Presentar Proposición').trim(),
             motivo_detalle || null,
             parseInt(tiempo_asignado_seg, 10) || 180
         ]);
@@ -1517,7 +1516,7 @@ app.delete('/api/mociones/:id', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 6. DOCUMENTOS Y PROPOSICIONES (SOLO ADMINISTRADORES RADICAN)
+// 6. PROPOSICIONES Y DOCUMENTOS (SOLO ADMINISTRADORES RADICAN)
 // =====================================================================
 app.get('/api/proyectos', async (req, res) => {
     try {
@@ -1593,11 +1592,11 @@ app.get('/api/proyectos/:id', async (req, res) => {
         `, [req.params.id]);
 
         if (result.rows.length === 0) {
-            return res.status(404).json({ error: 'Documento no encontrado.' });
+            return res.status(404).json({ error: 'Proposición no encontrada.' });
         }
         const doc = result.rows[0];
         if (!doc.visible_publico && !puedeVerPrivados) {
-            return res.status(403).json({ error: 'Acceso denegado a documento privado.' });
+            return res.status(403).json({ error: 'Acceso denegado a proposición privada.' });
         }
         res.json(doc);
     } catch (err) {
@@ -1707,7 +1706,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
         } = req.body;
 
         if (!titulo || !titulo.trim()) {
-            return res.status(400).json({ error: 'El título del documento o proposición es obligatorio.' });
+            return res.status(400).json({ error: 'El título de la proposición o documento es obligatorio.' });
         }
 
         let nombreAutor = (autor && autor.trim()) ? autor.trim() : 'Mesa Directiva';
@@ -1891,13 +1890,13 @@ function respuestaReglamentariaLocal(pregunta) {
         return '🏛️ **¿Qué es el Quórum?**\nEs el número mínimo de concejales presentes requerido para actuar:\n• **Quórum Deliberatorio (1/4 parte):** Permite abrir sesión y debatir.\n• **Quórum Decisorio (Mayoría simple: mitad + 1):** Requerido para aprobar proposiciones, mociones o proyectos.';
     }
     if (q.includes('proposicion') || q.includes('acuerdo') || q.includes('radicar')) {
-        return '📄 **Proposiciones y Documentos:**\nUna **Proposición** es una iniciativa escrita que se somete a consideración de la corporación (citaciones, solicitudes, modificaciones o declaraciones). La Secretaría General la radica en la pestaña **Documentos**.';
+        return '📄 **Proposiciones:**\nUna **Proposición** es una iniciativa escrita que se somete a consideración de la corporación (citaciones, solicitudes, modificaciones o declaraciones). La Secretaría General la radica en la pestaña **Proposiciones**.';
     }
     if (q.includes('bancada') || q.includes('comision')) {
-        return '👥 **Bancadas y Comisiones:**\n• **Bancadas:** Agrupación política de concejales (Gobierno, Oposición, Independientes) con derecho a vocería (5 min).\n• **Comisiones Permanentes (Primera y Segunda):** Estudian y dan primer debate a los proyectos según su materia antes de pasar a Plenaria.';
+        return '👥 **Bancadas y Comisiones:**\n• **Bancadas:** Agrupación política de concejales (Gobierno, Oposición, Independientes) con derecho a vocería.\n• **Comisiones Permanentes (Primera y Segunda):** Estudian y dan primer debate a los proyectos según su materia antes de pasar a Plenaria.';
     }
     if (q.includes('palabra') || q.includes('turno')) {
-        return '🎙️ **Uso de la Palabra:**\nSe solicita en la pestaña **Uso de la Palabra** por orden estricto de llegada:\n• **Ordinaria:** 3 minutos.\n• **Vocero de Bancada:** 5 minutos.\n• **Réplica:** 2 minutos.';
+        return '🎙️ **Uso de la Palabra:**\nSe solicita en la pestaña **Uso de la Palabra y Mociones** por orden estricto de llegada para presentar mociones o sustentar proposiciones.';
     }
     if (q.includes('votar') || q.includes('votacion') || q.includes('empate')) {
         return '🗳️ **Votación Nominal:**\nCada concejal emite un único voto (**SÍ**, **NO** o **ABSTENCIÓN**). Gana la mayoría simple. Si hay **empate**, el reglamento ordena repetir la votación una segunda vez; si persiste el empate, la iniciativa se archiva.';
@@ -1929,7 +1928,7 @@ Cumples DOS funciones principales:
   - Diferencia entre Proposición, Proyecto de Acuerdo, Ponencia y Constancia.
   - Funcionamiento de Comisiones Permanentes (Primera y Segunda), Plenaria, Mesa Directiva, Bancadas y Ley de Bancadas.
   - Reglas de votación nominal, mayorías y desempate en dos rondas.
-2. **Guía de la Plataforma:** Explicas cómo usar las 6 secciones (1. Quórum, 2. Documentos, 3. Uso de la Palabra y Mociones, 4. Votación, 5. Comisiones, 6. Curules).
+2. **Guía de la Plataforma:** Explicas cómo usar las 6 secciones (1. Quórum, 2. Proposiciones, 3. Uso de la Palabra y Mociones, 4. Votación, 5. Comisiones, 6. Curules).
 
 Reglas de respuesta:
 - Ten en cuenta el historial reciente de la conversación si el usuario hace preguntas de seguimiento (ej. "¿para qué sirven?", "¿cuánto tiempo dura?", "dame un ejemplo").
