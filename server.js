@@ -154,6 +154,29 @@ function limpiarSesionConcejalEnMemoria(idIntegrante) {
     }
 }
 
+function extraerArchivoDesdeBody(body = {}) {
+    const nombre = (body.archivo_nombre || body.nombre_archivo || body.fileName || '').toString().trim() || null;
+    const rawContenido = body.archivo_contenido ?? body.archivo_url ?? body.archivo_base64 ?? body.archivo ?? body.fileData ?? null;
+    const contenido = (typeof rawContenido === 'string' && rawContenido.trim()) ? rawContenido.trim() : null;
+
+    let tipo = (body.archivo_tipo || body.mime_type || body.tipo_archivo || body.fileType || '').toString().trim() || null;
+    if (!tipo && contenido && contenido.startsWith('data:')) {
+        const idxPuntoComa = contenido.indexOf(';');
+        if (idxPuntoComa > 5) {
+            tipo = contenido.substring(5, idxPuntoComa);
+        }
+    }
+
+    const html = (typeof body.archivo_html === 'string' && body.archivo_html.trim()) ? body.archivo_html.trim() : null;
+
+    return {
+        archivo_nombre: nombre,
+        archivo_tipo: tipo,
+        archivo_contenido: contenido,
+        archivo_html: html
+    };
+}
+
 const CURULES_INICIALES = [
     ['Kaory Carrero', 1, 1, true],
     ['Jordan Santiago Mora Reina', 3, 1, false],
@@ -435,6 +458,8 @@ async function inicializarBaseDatos() {
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_tipo VARCHAR(120)`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_contenido TEXT`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_html TEXT`,
+            `ALTER TABLE proyectos ALTER COLUMN archivo_contenido TYPE TEXT`,
+            `ALTER TABLE proyectos ALTER COLUMN archivo_html TYPE TEXT`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(80) DEFAULT 'Proposición'`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS autor VARCHAR(180) DEFAULT 'Mesa Directiva'`,
             `DELETE FROM proyectos a
@@ -1537,6 +1562,7 @@ app.get('/api/proyectos', async (req, res) => {
                    p.archivo_tipo,
                    p.archivo_contenido,
                    p.archivo_contenido AS archivo_url,
+                   p.archivo_contenido AS archivo_base64,
                    p.archivo_html,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_archivo,
@@ -1621,12 +1647,7 @@ async function radicarProposicionAdminHandler(req, res) {
             id_comision_asignada,
             id_comision,
             visible_publico,
-            es_publico,
-            archivo_nombre,
-            archivo_tipo,
-            archivo_contenido,
-            archivo_base64,
-            archivo_html
+            es_publico
         } = req.body;
 
         if (!titulo || !titulo.trim()) {
@@ -1645,7 +1666,7 @@ async function radicarProposicionAdminHandler(req, res) {
         const comId = rawCom ? parseInt(rawCom, 10) : null;
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
-        const contenidoArchivo = archivo_contenido || archivo_base64 || null;
+        const archivo = extraerArchivoDesdeBody(req.body);
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
@@ -1663,18 +1684,21 @@ async function radicarProposicionAdminHandler(req, res) {
             autorId,
             comId,
             esPublico,
-            archivo_nombre || null,
-            archivo_tipo || null,
-            contenidoArchivo,
-            archivo_html || null
+            archivo.archivo_nombre,
+            archivo.archivo_tipo,
+            archivo.archivo_contenido,
+            archivo.archivo_html
         ]);
 
+        const fila = inserted.rows[0];
         res.status(201).json({
-            ...inserted.rows[0],
-            archivo_url: inserted.rows[0].archivo_contenido,
-            es_publico: inserted.rows[0].visible_publico,
-            proyecto: inserted.rows[0],
-            codigo_radicado: inserted.rows[0].codigo_radicado
+            ...fila,
+            archivo_url: fila.archivo_contenido,
+            archivo_base64: fila.archivo_contenido,
+            es_publico: fila.visible_publico,
+            tiene_adjunto: Boolean(fila.archivo_contenido || fila.archivo_html),
+            proyecto: fila,
+            codigo_radicado: fila.codigo_radicado
         });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
@@ -1697,12 +1721,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             tipo_documento,
             autor,
             visible_publico,
-            es_publico,
-            archivo_nombre,
-            archivo_tipo,
-            archivo_contenido,
-            archivo_base64,
-            archivo_html
+            es_publico
         } = req.body;
 
         if (!titulo || !titulo.trim()) {
@@ -1725,7 +1744,7 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
         const comId = rawCom ? parseInt(rawCom, 10) : null;
         const rawVis = visible_publico !== undefined ? visible_publico : es_publico;
         const esPublico = rawVis !== false && rawVis !== 'false';
-        const contenidoArchivo = archivo_contenido || archivo_base64 || null;
+        const archivo = extraerArchivoDesdeBody(req.body);
 
         const inserted = await pool.query(`
             INSERT INTO proyectos (
@@ -1744,16 +1763,19 @@ app.post('/api/proyectos', verificarAdmin, async (req, res) => {
             comId,
             tipoDoc,
             esPublico,
-            archivo_nombre || null,
-            archivo_tipo || null,
-            contenidoArchivo,
-            archivo_html || null
+            archivo.archivo_nombre,
+            archivo.archivo_tipo,
+            archivo.archivo_contenido,
+            archivo.archivo_html
         ]);
 
+        const fila = inserted.rows[0];
         res.status(201).json({
-            ...inserted.rows[0],
-            archivo_url: inserted.rows[0].archivo_contenido,
-            es_publico: inserted.rows[0].visible_publico
+            ...fila,
+            archivo_url: fila.archivo_contenido,
+            archivo_base64: fila.archivo_contenido,
+            es_publico: fila.visible_publico,
+            tiene_adjunto: Boolean(fila.archivo_contenido || fila.archivo_html)
         });
         emitirEventoTiempoReal('proyectos');
     } catch (err) {
