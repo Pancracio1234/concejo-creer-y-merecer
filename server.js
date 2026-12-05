@@ -535,6 +535,7 @@ async function inicializarBaseDatos() {
             `ALTER TABLE proyectos ALTER COLUMN codigo_radicado DROP NOT NULL`,
             `ALTER TABLE proyectos ALTER COLUMN id_autor DROP NOT NULL`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS visible_publico BOOLEAN DEFAULT TRUE`,
+            `UPDATE proyectos SET visible_publico = TRUE WHERE visible_publico IS NULL`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_nombre VARCHAR(255)`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_tipo VARCHAR(120)`,
             `ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS archivo_contenido TEXT`,
@@ -1298,7 +1299,6 @@ app.get('/api/intervenciones/:id_sesion', async (req, res) => {
             return res.status(400).json({ error: 'ID de sesión no válido.' });
         }
 
-        // Corregido: sin DISTINCT ON inválido y ordenando limpiamente por turno
         const result = await pool.query(`
             SELECT iv.id_intervencion, iv.id_sesion, iv.id_integrante, iv.orden_turno,
                    iv.tipo_intervencion, iv.motivo_detalle, iv.tiempo_asignado_seg,
@@ -1521,12 +1521,6 @@ app.delete('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
 // =====================================================================
 // 5B. MOCIONES Y ALERTA GLOBAL DE INTERRUPCIÓN (CONCEJALES Y ADMIN)
 // =====================================================================
-const MOCIONES_PERMITIDAS = [
-    'Moción de Réplica',
-    'Moción de Orden',
-    'Moción de Suficiente Ilustración'
-];
-
 app.get('/api/mociones/:id_sesion', async (req, res) => {
     try {
         const idSes = parseEnteroPositivo(req.params.id_sesion);
@@ -1601,15 +1595,27 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
         await asegurarTablaMociones(client);
         await client.query('BEGIN');
         const { id_sesion, tipo_mocion, id_integrante: idIntegranteBody } = req.body || {};
-        const idSes = parseEnteroPositivo(id_sesion);
+        let idSes = parseEnteroPositivo(id_sesion);
+
+        if (!idSes) {
+            const ultSes = await client.query('SELECT id_sesion FROM sesiones ORDER BY id_sesion DESC LIMIT 1');
+            if (ultSes.rows.length > 0) {
+                idSes = ultSes.rows[0].id_sesion;
+            }
+        }
 
         if (!idSes) {
             await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'No hay ninguna sesión activa seleccionada.' });
+            return res.status(400).json({ error: 'No hay ninguna sesión creada en el sistema.' });
         }
 
-        const tipoLimpio = (tipo_mocion || '').trim();
-        if (!tipoLimpio || !MOCIONES_PERMITIDAS.includes(tipoLimpio)) {
+        const tipoNorm = normalizar(tipo_mocion);
+        let tipoLimpio = '';
+        if (tipoNorm.includes('replica')) tipoLimpio = 'Moción de Réplica';
+        else if (tipoNorm.includes('orden')) tipoLimpio = 'Moción de Orden';
+        else if (tipoNorm.includes('ilustracion')) tipoLimpio = 'Moción de Suficiente Ilustración';
+
+        if (!tipoLimpio) {
             await client.query('ROLLBACK');
             return res.status(400).json({ error: 'Tipo de moción no válido. Solo se permite Moción de Réplica, Moción de Orden o Moción de Suficiente Ilustración.' });
         }
@@ -1671,6 +1677,7 @@ app.post('/api/mociones', verificarConcejalOAdmin, async (req, res) => {
 
         res.status(201).json(mocionCompleta);
         emitirEventoTiempoReal('intervenciones');
+        emitirEventoTiempoReal('mociones');
         emitirEventoTiempoReal('mocion_urgente', { mocion: mocionCompleta });
     } catch (err) {
         await client.query('ROLLBACK');
@@ -1699,6 +1706,7 @@ app.put('/api/mociones/:id/atender', verificarAdmin, async (req, res) => {
         }
 
         res.json(updated.rows[0]);
+        emitirEventoTiempoReal('mociones');
         emitirEventoTiempoReal('mocion_atendida', { id_mocion: updated.rows[0].id_mocion });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1732,7 +1740,7 @@ app.delete('/api/mociones/:id', verificarAdmin, async (req, res) => {
 });
 
 // =====================================================================
-// 6. PROPOSICIONES Y DOCUMENTOS (SOLO ADMINISTRADORES RADICAN)
+// 6. PROPOSICIONES Y DOCUMENTOS (VISIBLES PARA TODOS Y CARGA LIGERA)
 // =====================================================================
 app.get('/api/proyectos', async (req, res) => {
     try {
@@ -1746,14 +1754,10 @@ app.get('/api/proyectos', async (req, res) => {
                    COALESCE(c.nombre, 'Plenaria') AS comision,
                    COALESCE(c.nombre, 'Plenaria') AS nombre_comision,
                    p.tipo_documento, p.estado,
-                   p.visible_publico,
-                   p.visible_publico AS es_publico,
+                   COALESCE(p.visible_publico, TRUE) AS visible_publico,
+                   COALESCE(p.visible_publico, TRUE) AS es_publico,
                    p.archivo_nombre,
                    p.archivo_tipo,
-                   p.archivo_contenido,
-                   p.archivo_contenido AS archivo_url,
-                   p.archivo_contenido AS archivo_base64,
-                   p.archivo_html,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_archivo,
                    uv.resultado_final AS resultado_votacion,
@@ -1768,7 +1772,7 @@ app.get('/api/proyectos', async (req, res) => {
                 ORDER BY id_votacion DESC
                 LIMIT 1
             ) uv ON TRUE
-            ${puedeVerPrivados ? '' : 'WHERE p.visible_publico = TRUE'}
+            ${puedeVerPrivados ? '' : 'WHERE COALESCE(p.visible_publico, TRUE) = TRUE'}
             ORDER BY p.id_proyecto ASC
         `;
         const result = await pool.query(query);
@@ -1784,8 +1788,6 @@ app.get('/api/proyectos/:id', async (req, res) => {
         if (!idProy) {
             return res.status(400).json({ error: 'ID de proposición no válido.' });
         }
-        const sesion = obtenerUsuarioOpcional(req);
-        const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
 
         const result = await pool.query(`
             SELECT p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
@@ -1794,8 +1796,8 @@ app.get('/api/proyectos/:id', async (req, res) => {
                    COALESCE(c.nombre, 'Plenaria') AS comision,
                    COALESCE(c.nombre, 'Plenaria') AS nombre_comision,
                    p.tipo_documento, p.estado,
-                   p.visible_publico,
-                   p.visible_publico AS es_publico,
+                   COALESCE(p.visible_publico, TRUE) AS visible_publico,
+                   COALESCE(p.visible_publico, TRUE) AS es_publico,
                    p.archivo_nombre,
                    p.archivo_tipo,
                    (p.archivo_contenido IS NOT NULL OR p.archivo_html IS NOT NULL) AS tiene_adjunto,
@@ -1814,11 +1816,8 @@ app.get('/api/proyectos/:id', async (req, res) => {
         if (result.rows.length === 0) {
             return res.status(404).json({ error: 'Proposición no encontrada.' });
         }
-        const doc = result.rows[0];
-        if (!doc.visible_publico && !puedeVerPrivados) {
-            return res.status(403).json({ error: 'Acceso denegado a proposición privada.' });
-        }
-        res.json(doc);
+
+        res.json(result.rows[0]);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -2059,19 +2058,19 @@ async function obtenerBalanceLegislativoHandler(req, res) {
             SELECT p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
                    COALESCE(i.nombre_completo, p.autor, 'Mesa Directiva') AS autor,
                    COALESCE(c.nombre, 'Plenaria') AS comision,
-                   p.tipo_documento, p.estado, p.visible_publico, p.fecha_radicacion
+                   p.tipo_documento, p.estado, COALESCE(p.visible_publico, TRUE) AS visible_publico, p.fecha_radicacion
             FROM proyectos p
             LEFT JOIN integrantes i ON p.id_autor = i.id_integrante
             LEFT JOIN comisiones c ON p.id_comision_asignada = c.id_comision
-            ${puedeVerPrivados ? '' : 'WHERE p.visible_publico = TRUE'}
+            ${puedeVerPrivados ? '' : 'WHERE COALESCE(p.visible_publico, TRUE) = TRUE'}
             ORDER BY p.id_proyecto ASC
         `);
 
         const votRes = await pool.query(`
             SELECT v.id_votacion, v.id_sesion, v.id_proyecto, v.ronda_numero, v.resultado_final, v.estado,
-                   COUNT(CASE WHEN vo.opcion = 'SI' THEN 1 END)::int AS votos_si,
-                   COUNT(CASE WHEN vo.opcion = 'NO' THEN 1 END)::int AS votos_no,
-                   COUNT(CASE WHEN vo.opcion = 'ABSTENCION' THEN 1 END)::int AS votos_abs
+                   COUNT(CASE WHEN UPPER(TRIM(vo.opcion)) = 'SI' THEN 1 END)::int AS votos_si,
+                   COUNT(CASE WHEN UPPER(TRIM(vo.opcion)) = 'NO' THEN 1 END)::int AS votos_no,
+                   COUNT(CASE WHEN UPPER(TRIM(vo.opcion)) = 'ABSTENCION' THEN 1 END)::int AS votos_abs
             FROM votaciones v
             LEFT JOIN votos vo ON v.id_votacion = vo.id_votacion
             WHERE v.id_proyecto IS NOT NULL
@@ -2425,7 +2424,7 @@ async function dictaminarYCerrarVotacion(id_votacion) {
             return vot;
         }
 
-        const votosRes = await client.query('SELECT opcion FROM votos WHERE id_votacion = $1', [idNum]);
+        const votosRes = await client.query('SELECT UPPER(TRIM(opcion)) AS opcion FROM votos WHERE id_votacion = $1', [idNum]);
         const si = votosRes.rows.filter(v => v.opcion === 'SI').length;
         const no = votosRes.rows.filter(v => v.opcion === 'NO').length;
         const abs = votosRes.rows.filter(v => v.opcion === 'ABSTENCION').length;
@@ -2596,10 +2595,12 @@ async function obtenerDetalleVotacionHandler(req, res) {
 
         const votosRes = await pool.query(`
             SELECT DISTINCT ON (vo.id_integrante)
-                   vo.id_voto, vo.id_votacion, vo.id_integrante, vo.opcion,
-                   vo.opcion AS voto,
+                   vo.id_voto, vo.id_votacion, vo.id_integrante,
+                   UPPER(TRIM(vo.opcion)) AS opcion,
+                   UPPER(TRIM(vo.opcion)) AS voto,
                    vo.fecha_voto,
-                   i.nombre_completo,
+                   COALESCE(i.nombre_completo, 'Concejal #' || vo.id_integrante) AS nombre_completo,
+                   COALESCE(i.nombre_completo, 'Concejal #' || vo.id_integrante) AS concejal,
                    i.id_bancada,
                    i.id_comision,
                    COALESCE(b.nombre, 'Independientes') AS bancada,
@@ -2607,7 +2608,7 @@ async function obtenerDetalleVotacionHandler(req, res) {
                    COALESCE(c.nombre, 'Sin Comisión') AS comision,
                    COALESCE(c.nombre, 'Sin Comisión') AS nombre_comision
             FROM votos vo
-            JOIN integrantes i ON vo.id_integrante = i.id_integrante
+            LEFT JOIN integrantes i ON vo.id_integrante = i.id_integrante
             LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
             LEFT JOIN comisiones c ON i.id_comision = c.id_comision
             WHERE vo.id_votacion = $1
@@ -2675,27 +2676,31 @@ app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
 
         const id_integrante = req.concejal.id_integrante;
 
-        if (votActual.ambito === 'Comisión Primera' && req.concejal.id_comision !== 1) {
+        if (votActual.ambito === 'Comisión Primera' && Number(req.concejal.id_comision) !== 1) {
             return res.status(403).json({ error: 'Esta votación es exclusiva de la Comisión Primera.' });
         }
-        if (votActual.ambito === 'Comisión Segunda' && req.concejal.id_comision !== 2) {
+        if (votActual.ambito === 'Comisión Segunda' && Number(req.concejal.id_comision) !== 2) {
             return res.status(403).json({ error: 'Esta votación es exclusiva de la Comisión Segunda.' });
         }
 
-        const inserted = await pool.query(
-            `INSERT INTO votos (id_votacion, id_integrante, opcion)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (id_votacion, id_integrante) DO NOTHING
-             RETURNING id_voto`,
-            [idVot, id_integrante, opcionNormalizada]
+        const yaVoto = await pool.query(
+            'SELECT id_voto FROM votos WHERE id_votacion = $1 AND id_integrante = $2',
+            [idVot, id_integrante]
         );
 
-        if (inserted.rows.length === 0) {
+        if (yaVoto.rows.length > 0) {
             return res.status(400).json({ error: 'Su curul ya depositó su único voto definitivo en esta urna.' });
         }
 
-        res.status(201).json({ ok: true });
+        await pool.query(
+            `INSERT INTO votos (id_votacion, id_integrante, opcion)
+             VALUES ($1, $2, $3)`,
+            [idVot, id_integrante, opcionNormalizada]
+        );
+
+        res.status(201).json({ ok: true, opcion: opcionNormalizada });
         emitirEventoTiempoReal('votos');
+        emitirEventoTiempoReal('votaciones');
     } catch (err) {
         if (err.code === '23505') {
             return res.status(400).json({ error: 'Su curul ya depositó su único voto definitivo en esta urna.' });
