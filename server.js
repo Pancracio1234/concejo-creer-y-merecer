@@ -31,14 +31,22 @@ app.use(express.static(path.join(__dirname, 'public')));
 // =====================================================================
 // CONEXIÓN A POSTGRESQL (NEON / RENDER) CON POOL OPTIMIZADO
 // =====================================================================
+if (!process.env.DATABASE_URL) {
+    console.warn('⚠️ Variable de entorno DATABASE_URL no definida.');
+}
+
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: process.env.DATABASE_URL && !process.env.DATABASE_URL.includes('localhost')
+    ssl: process.env.DATABASE_URL && !process.env.DATABASE_URL.includes('localhost') && !process.env.DATABASE_URL.includes('127.0.0.1')
         ? { rejectUnauthorized: false }
         : false,
     max: 15,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 8000
+});
+
+pool.on('error', (err) => {
+    console.error('❌ Error inesperado en el pool de PostgreSQL:', err.message);
 });
 
 const ai = ((process.env.GEMINI_API_KEY || '').trim() && GoogleGenAI)
@@ -107,11 +115,11 @@ async function consultarGemini({ contents, systemInstruction, temperature = 0.25
         throw new Error('Falta GEMINI_API_KEY en las variables de entorno.');
     }
 
-    const modeloPrincipal = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+    const modeloPrincipal = (process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite').trim();
     const candidatos = Array.from(new Set([
         modeloPrincipal,
-        'gemini-3.5-flash-lite',
-        'gemini-2.5-flash-lite'
+        'gemini-2.5-flash-lite',
+        'gemini-2.5-flash'
     ]));
 
     let ultimoError = null;
@@ -150,7 +158,11 @@ function parsearJsonSeguro(texto) {
         const inicio = limpio.indexOf('{');
         const fin = limpio.lastIndexOf('}');
         if (inicio !== -1 && fin !== -1 && fin > inicio) {
-            return JSON.parse(limpio.slice(inicio, fin + 1));
+            try {
+                return JSON.parse(limpio.slice(inicio, fin + 1));
+            } catch (__) {
+                return null;
+            }
         }
         return null;
     }
@@ -159,8 +171,9 @@ function parsearJsonSeguro(texto) {
 const CLAVE_ADMIN = process.env.ADMIN_PASSWORD || 'Concejo2026)';
 const CLAVE_CONCEJAL = process.env.CONCEJAL_PASSWORD || 'CreerYMerecer2026';
 
-const sesionesActivas = new Map();
-const sesionPorConcejal = new Map();
+const TTL_SESION_MS = 12 * 60 * 60 * 1000; // 12 horas
+const sesionesActivas = new Map(); // token -> { rol, usuario, expiresAt }
+const sesionPorConcejal = new Map(); // id_integrante -> token
 
 const solicitudesEnProceso = new Set();
 const cierresEnProceso = new Set();
@@ -194,6 +207,22 @@ function parseEnteroPositivo(valor) {
     if (valor === null || valor === undefined || valor === '') return null;
     const num = parseInt(String(valor).trim(), 10);
     return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+function obtenerSesionValida(token) {
+    if (!token || typeof token !== 'string') return null;
+    const sesion = sesionesActivas.get(token);
+    if (!sesion) return null;
+    if (sesion.expiresAt && Date.now() > sesion.expiresAt) {
+        sesionesActivas.delete(token);
+        if (sesion.rol === 'concejal' && sesion.usuario?.id_integrante) {
+            if (sesionPorConcejal.get(sesion.usuario.id_integrante) === token) {
+                sesionPorConcejal.delete(sesion.usuario.id_integrante);
+            }
+        }
+        return null;
+    }
+    return sesion;
 }
 
 function limpiarSesionConcejalEnMemoria(idIntegrante) {
@@ -569,7 +598,7 @@ async function inicializarBaseDatos() {
 // =====================================================================
 function verificarAdmin(req, res, next) {
     const token = req.headers['x-admin-token'];
-    const sesion = token ? sesionesActivas.get(token) : null;
+    const sesion = obtenerSesionValida(token);
     if (!sesion || sesion.rol !== 'admin') {
         return res.status(401).json({ error: 'Acceso denegado. Se requiere sesión de Administrador.' });
     }
@@ -579,7 +608,7 @@ function verificarAdmin(req, res, next) {
 
 function verificarConcejal(req, res, next) {
     const token = req.headers['x-concejal-token'];
-    const sesion = token ? sesionesActivas.get(token) : null;
+    const sesion = obtenerSesionValida(token);
     if (!sesion || sesion.rol !== 'concejal') {
         return res.status(401).json({ error: 'Acceso denegado. Debe iniciar sesión como Honorable Concejal.' });
     }
@@ -589,13 +618,13 @@ function verificarConcejal(req, res, next) {
 
 function obtenerUsuarioOpcional(req) {
     const adminToken = req.headers['x-admin-token'];
-    if (adminToken && sesionesActivas.has(adminToken)) {
-        return sesionesActivas.get(adminToken);
-    }
+    const sesionAdmin = obtenerSesionValida(adminToken);
+    if (sesionAdmin) return sesionAdmin;
+
     const concejalToken = req.headers['x-concejal-token'];
-    if (concejalToken && sesionesActivas.has(concejalToken)) {
-        return sesionesActivas.get(concejalToken);
-    }
+    const sesionConcejal = obtenerSesionValida(concejalToken);
+    if (sesionConcejal) return sesionConcejal;
+
     return null;
 }
 
@@ -652,7 +681,7 @@ app.post('/api/sesion/login', async (req, res) => {
                 console.warn('⚠️ Registro opcional de administrador omitido:', e.message);
             }
 
-            sesionesActivas.set(token, { rol: 'admin', usuario });
+            sesionesActivas.set(token, { rol: 'admin', usuario, expiresAt: Date.now() + TTL_SESION_MS });
             return res.json({ rol: 'admin', token, usuario });
         }
 
@@ -697,7 +726,7 @@ app.post('/api/sesion/login', async (req, res) => {
             }
 
             const tokenEnMemoria = sesionPorConcejal.get(encontrado.id_integrante);
-            const tieneSesionEnMemoria = tokenEnMemoria && sesionesActivas.has(tokenEnMemoria);
+            const tieneSesionEnMemoria = tokenEnMemoria && Boolean(obtenerSesionValida(tokenEnMemoria));
 
             if (tieneSesionEnMemoria) {
                 return res.status(409).json({
@@ -723,7 +752,7 @@ app.post('/api/sesion/login', async (req, res) => {
                 [token, encontrado.id_integrante]
             );
 
-            sesionesActivas.set(token, { rol: 'concejal', usuario });
+            sesionesActivas.set(token, { rol: 'concejal', usuario, expiresAt: Date.now() + TTL_SESION_MS });
             sesionPorConcejal.set(encontrado.id_integrante, token);
 
             return res.json({ rol: 'concejal', token, usuario });
@@ -759,7 +788,7 @@ app.get('/api/sesion/verificar', async (req, res) => {
 
             if (dbRes.rows.length > 0) {
                 const usuario = dbRes.rows[0];
-                sesionesActivas.set(concejalToken, { rol: 'concejal', usuario });
+                sesionesActivas.set(concejalToken, { rol: 'concejal', usuario, expiresAt: Date.now() + TTL_SESION_MS });
                 sesionPorConcejal.set(usuario.id_integrante, concejalToken);
                 return res.json({ rol: 'concejal', usuario });
             }
@@ -848,7 +877,9 @@ app.get('/api/eventos', (req, res) => {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders();
+    if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+    }
 
     res.write(`data: ${JSON.stringify({ tipo: 'conectado' })}\n\n`);
     clientesSSE.add(res);
@@ -921,14 +952,17 @@ app.put('/api/configuracion-visual', verificarAdmin, async (req, res) => {
             ? Boolean(marca_agua_visible)
             : (actual.marca_agua_visible !== null ? Boolean(actual.marca_agua_visible) : true);
         const nuevoEstilo = marca_agua_estilo !== undefined
-            ? marca_agua_estilo
+            ? String(marca_agua_estilo).trim()
             : (actual.marca_agua_estilo || 'oro');
-        const nuevaOpac = marca_agua_opacidad !== undefined
+        const opacidadParsed = marca_agua_opacidad !== undefined
             ? parseInt(marca_agua_opacidad, 10)
             : (actual.marca_agua_opacidad ?? 13);
-        const nuevoTam = marca_agua_tamano !== undefined
+        const nuevaOpac = Number.isFinite(opacidadParsed) ? Math.max(0, Math.min(100, opacidadParsed)) : 13;
+
+        const tamanoParsed = marca_agua_tamano !== undefined
             ? parseInt(marca_agua_tamano, 10)
             : (actual.marca_agua_tamano ?? 560);
+        const nuevoTam = Number.isFinite(tamanoParsed) ? Math.max(100, Math.min(2000, tamanoParsed)) : 560;
 
         const updated = await pool.query(`
             INSERT INTO configuracion_visual (
@@ -1085,7 +1119,10 @@ app.delete('/api/integrantes/:id', verificarAdmin, async (req, res) => {
             return res.status(400).json({ error: 'ID de curul no válido.' });
         }
         limpiarSesionConcejalEnMemoria(idInt);
-        await pool.query('DELETE FROM integrantes WHERE id_integrante = $1', [idInt]);
+        const delRes = await pool.query('DELETE FROM integrantes WHERE id_integrante = $1 RETURNING id_integrante', [idInt]);
+        if (delRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Curul no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('integrantes');
         emitirEventoTiempoReal('asistencias');
@@ -1157,7 +1194,10 @@ app.delete('/api/sesiones/:id', verificarAdmin, async (req, res) => {
         if (!idSes) {
             return res.status(400).json({ error: 'ID de sesión no válido.' });
         }
-        await pool.query('DELETE FROM sesiones WHERE id_sesion = $1', [idSes]);
+        const delRes = await pool.query('DELETE FROM sesiones WHERE id_sesion = $1 RETURNING id_sesion', [idSes]);
+        if (delRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Sesión no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('sesiones');
     } catch (err) {
@@ -1214,14 +1254,17 @@ app.put('/api/asistencias/:id_asistencia', verificarAdmin, async (req, res) => {
             return res.status(400).json({ error: 'ID de asistencia no válido.' });
         }
         const { estado } = req.body || {};
-        if (!estado) {
+        if (!estado || !String(estado).trim()) {
             return res.status(400).json({ error: 'Debe indicar el estado de asistencia.' });
         }
         const updated = await pool.query(
             'UPDATE asistencias SET estado = $1, hora_registro = NOW() WHERE id_asistencia = $2 RETURNING id_asistencia, estado',
-            [estado, idAsis]
+            [String(estado).trim(), idAsis]
         );
-        res.json(updated.rows[0] || { ok: true });
+        if (updated.rows.length === 0) {
+            return res.status(404).json({ error: 'Registro de asistencia no encontrado.' });
+        }
+        res.json(updated.rows[0]);
         emitirEventoTiempoReal('asistencias');
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1255,9 +1298,9 @@ app.get('/api/intervenciones/:id_sesion', async (req, res) => {
             return res.status(400).json({ error: 'ID de sesión no válido.' });
         }
 
+        // Corregido: sin DISTINCT ON inválido y ordenando limpiamente por turno
         const result = await pool.query(`
-            SELECT DISTINCT ON (iv.id_intervencion)
-                   iv.id_intervencion, iv.id_sesion, iv.id_integrante, iv.orden_turno,
+            SELECT iv.id_intervencion, iv.id_sesion, iv.id_integrante, iv.orden_turno,
                    iv.tipo_intervencion, iv.motivo_detalle, iv.tiempo_asignado_seg,
                    iv.tiempo_usado_seg, iv.estado,
                    i.nombre_completo,
@@ -1272,15 +1315,13 @@ app.get('/api/intervenciones/:id_sesion', async (req, res) => {
             LEFT JOIN bancadas b ON i.id_bancada = b.id_bancada
             LEFT JOIN comisiones c ON i.id_comision = c.id_comision
             WHERE iv.id_sesion = $1
-            ORDER BY iv.id_intervencion ASC
+            ORDER BY iv.orden_turno ASC, iv.id_intervencion ASC
         `, [idSes]);
 
-        const ordenados = result.rows
-            .sort((a, b) => a.orden_turno - b.orden_turno || a.id_intervencion - b.id_intervencion)
-            .map((fila, idx) => ({
-                ...fila,
-                orden_turno: idx + 1
-            }));
+        const ordenados = result.rows.map((fila, idx) => ({
+            ...fila,
+            orden_turno: idx + 1
+        }));
 
         res.json(ordenados);
     } catch (err) {
@@ -1345,7 +1386,11 @@ app.post('/api/intervenciones/solicitar', verificarConcejal, async (req, res) =>
         ]);
 
         const activosRes = await pool.query(
-            'SELECT COUNT(*)::int AS pos FROM intervenciones WHERE id_sesion = $1 AND id_intervencion <= $2',
+            `SELECT COUNT(*)::int AS pos
+             FROM intervenciones
+             WHERE id_sesion = $1
+               AND LOWER(COALESCE(estado, '')) NOT IN ('finalizada', 'cancelada')
+               AND id_intervencion <= $2`,
             [idSes, inserted.rows[0].id_intervencion]
         );
 
@@ -1427,6 +1472,8 @@ app.post('/api/intervenciones', verificarAdmin, async (req, res) => {
     }
 });
 
+const ESTADOS_INTERVENCION_VALIDOS = new Set(['Pendiente', 'En Espera', 'En Curso', 'Finalizada', 'Cancelada']);
+
 app.put('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
     try {
         const idIntv = parseEnteroPositivo(req.params.id);
@@ -1434,10 +1481,19 @@ app.put('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
             return res.status(400).json({ error: 'ID de intervención no válido.' });
         }
         const { tiempo_usado_seg, estado } = req.body || {};
-        await pool.query(
-            'UPDATE intervenciones SET tiempo_usado_seg = $1, estado = $2 WHERE id_intervencion = $3',
-            [tiempo_usado_seg || 0, estado || 'En Curso', idIntv]
+        const estadoFinal = estado || 'En Curso';
+        if (!ESTADOS_INTERVENCION_VALIDOS.has(estadoFinal)) {
+            return res.status(400).json({ error: 'Estado de intervención no válido.' });
+        }
+        const tiempoNum = Math.max(0, parseInt(tiempo_usado_seg, 10) || 0);
+
+        const updated = await pool.query(
+            'UPDATE intervenciones SET tiempo_usado_seg = $1, estado = $2 WHERE id_intervencion = $3 RETURNING id_intervencion',
+            [tiempoNum, estadoFinal, idIntv]
         );
+        if (updated.rows.length === 0) {
+            return res.status(404).json({ error: 'Intervención no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('intervenciones');
     } catch (err) {
@@ -1451,7 +1507,10 @@ app.delete('/api/intervenciones/:id', verificarAdmin, async (req, res) => {
         if (!idIntv) {
             return res.status(400).json({ error: 'ID de intervención no válido.' });
         }
-        await pool.query('DELETE FROM intervenciones WHERE id_intervencion = $1', [idIntv]);
+        const delRes = await pool.query('DELETE FROM intervenciones WHERE id_intervencion = $1 RETURNING id_intervencion', [idIntv]);
+        if (delRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Intervención no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('intervenciones');
     } catch (err) {
@@ -1681,8 +1740,7 @@ app.get('/api/proyectos', async (req, res) => {
         const puedeVerPrivados = sesion && (sesion.rol === 'admin' || sesion.rol === 'concejal');
 
         const query = `
-            SELECT DISTINCT ON (p.id_proyecto)
-                   p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
+            SELECT p.id_proyecto, p.codigo_radicado, p.titulo, p.descripcion,
                    COALESCE(i.nombre_completo, p.autor, 'Mesa Directiva') AS autor,
                    p.id_autor, p.id_comision_asignada,
                    COALESCE(c.nombre, 'Plenaria') AS comision,
@@ -1929,7 +1987,16 @@ app.put('/api/proyectos/:id/estado', verificarAdmin, async (req, res) => {
         if (!idProy) {
             return res.status(400).json({ error: 'ID de proposición no válido.' });
         }
-        await pool.query('UPDATE proyectos SET estado = $1 WHERE id_proyecto = $2', [req.body?.estado, idProy]);
+        if (!req.body?.estado || !String(req.body.estado).trim()) {
+            return res.status(400).json({ error: 'Debe indicar el nuevo estado.' });
+        }
+        const upd = await pool.query(
+            'UPDATE proyectos SET estado = $1 WHERE id_proyecto = $2 RETURNING id_proyecto',
+            [String(req.body.estado).trim(), idProy]
+        );
+        if (upd.rows.length === 0) {
+            return res.status(404).json({ error: 'Proposición no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
         emitirEventoTiempoReal('acta');
@@ -1946,7 +2013,13 @@ app.put('/api/proyectos/:id/visibilidad', verificarAdmin, async (req, res) => {
         }
         const rawVis = req.body?.visible_publico !== undefined ? req.body.visible_publico : req.body?.es_publico;
         const esPublico = Boolean(rawVis);
-        await pool.query('UPDATE proyectos SET visible_publico = $1 WHERE id_proyecto = $2', [esPublico, idProy]);
+        const upd = await pool.query(
+            'UPDATE proyectos SET visible_publico = $1 WHERE id_proyecto = $2 RETURNING id_proyecto',
+            [esPublico, idProy]
+        );
+        if (upd.rows.length === 0) {
+            return res.status(404).json({ error: 'Proposición no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
         emitirEventoTiempoReal('acta');
@@ -1961,7 +2034,10 @@ app.delete('/api/proyectos/:id', verificarAdmin, async (req, res) => {
         if (!idProy) {
             return res.status(400).json({ error: 'ID de proposición no válido.' });
         }
-        await pool.query('DELETE FROM proyectos WHERE id_proyecto = $1', [idProy]);
+        const del = await pool.query('DELETE FROM proyectos WHERE id_proyecto = $1 RETURNING id_proyecto', [idProy]);
+        if (del.rows.length === 0) {
+            return res.status(404).json({ error: 'Proposición no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('proyectos');
         emitirEventoTiempoReal('acta');
@@ -2335,13 +2411,21 @@ async function dictaminarYCerrarVotacion(id_votacion) {
     }
     cierresEnProceso.add(idNum);
 
+    const client = await pool.connect();
     try {
-        const votRes = await pool.query('SELECT * FROM votaciones WHERE id_votacion = $1', [idNum]);
-        if (votRes.rows.length === 0) return null;
+        await client.query('BEGIN');
+        const votRes = await client.query('SELECT * FROM votaciones WHERE id_votacion = $1 FOR UPDATE', [idNum]);
+        if (votRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return null;
+        }
         const vot = votRes.rows[0];
-        if (vot.estado === 'Cerrada') return vot;
+        if (vot.estado === 'Cerrada') {
+            await client.query('COMMIT');
+            return vot;
+        }
 
-        const votosRes = await pool.query('SELECT opcion FROM votos WHERE id_votacion = $1', [idNum]);
+        const votosRes = await client.query('SELECT opcion FROM votos WHERE id_votacion = $1', [idNum]);
         const si = votosRes.rows.filter(v => v.opcion === 'SI').length;
         const no = votosRes.rows.filter(v => v.opcion === 'NO').length;
         const abs = votosRes.rows.filter(v => v.opcion === 'ABSTENCION').length;
@@ -2375,7 +2459,7 @@ async function dictaminarYCerrarVotacion(id_votacion) {
             }
         }
 
-        const updated = await pool.query(`
+        const updated = await client.query(`
             UPDATE votaciones
             SET estado = 'Cerrada',
                 fecha_cierre = $1,
@@ -2387,7 +2471,10 @@ async function dictaminarYCerrarVotacion(id_votacion) {
 
         if (updated.rows.length > 0) {
             if (vot.id_proyecto && nuevoEstadoProyecto) {
-                await pool.query('UPDATE proyectos SET estado = $1 WHERE id_proyecto = $2', [nuevoEstadoProyecto, vot.id_proyecto]);
+                await client.query('UPDATE proyectos SET estado = $1 WHERE id_proyecto = $2', [nuevoEstadoProyecto, vot.id_proyecto]);
+            }
+            await client.query('COMMIT');
+            if (vot.id_proyecto && nuevoEstadoProyecto) {
                 emitirEventoTiempoReal('proyectos');
             }
             emitirEventoTiempoReal('votaciones');
@@ -2395,9 +2482,14 @@ async function dictaminarYCerrarVotacion(id_votacion) {
             return updated.rows[0];
         }
 
+        await client.query('COMMIT');
         const fallback = await pool.query('SELECT * FROM votaciones WHERE id_votacion = $1', [idNum]);
         return fallback.rows[0];
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
     } finally {
+        client.release();
         cierresEnProceso.delete(idNum);
     }
 }
@@ -2443,7 +2535,8 @@ app.post('/api/votaciones', verificarAdmin, async (req, res) => {
         const { id_sesion, id_proyecto, titulo, asunto, descripcion, ambito, duracion_seg, duracion_segundos } = req.body || {};
         const proyId = parseEnteroPositivo(id_proyecto);
         const sesId = parseEnteroPositivo(id_sesion);
-        const duracion = parseInt(duracion_seg || duracion_segundos, 10) || 120;
+        const duracionRaw = parseInt(duracion_seg || duracion_segundos, 10);
+        const duracion = Number.isFinite(duracionRaw) && duracionRaw > 0 ? duracionRaw : 120;
 
         let tituloFinal = (titulo || asunto || '').toString().trim();
         if (!tituloFinal && proyId) {
@@ -2589,18 +2682,17 @@ app.post('/api/votaciones/:id/votar', verificarConcejal, async (req, res) => {
             return res.status(403).json({ error: 'Esta votación es exclusiva de la Comisión Segunda.' });
         }
 
-        const yaVoto = await pool.query(
-            'SELECT id_voto FROM votos WHERE id_votacion = $1 AND id_integrante = $2',
-            [idVot, id_integrante]
-        );
-        if (yaVoto.rows.length > 0) {
-            return res.status(400).json({ error: 'Su curul ya depositó su único voto definitivo en esta urna.' });
-        }
-
-        await pool.query(
-            'INSERT INTO votos (id_votacion, id_integrante, opcion) VALUES ($1, $2, $3)',
+        const inserted = await pool.query(
+            `INSERT INTO votos (id_votacion, id_integrante, opcion)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (id_votacion, id_integrante) DO NOTHING
+             RETURNING id_voto`,
             [idVot, id_integrante, opcionNormalizada]
         );
+
+        if (inserted.rows.length === 0) {
+            return res.status(400).json({ error: 'Su curul ya depositó su único voto definitivo en esta urna.' });
+        }
 
         res.status(201).json({ ok: true });
         emitirEventoTiempoReal('votos');
@@ -2620,13 +2712,20 @@ app.put('/api/votaciones/:id/estado', verificarAdmin, async (req, res) => {
         }
         const { estado } = req.body || {};
         if (estado === 'Cerrada') {
-            await dictaminarYCerrarVotacion(idVot);
+            const cerrada = await dictaminarYCerrarVotacion(idVot);
+            if (!cerrada) {
+                return res.status(404).json({ error: 'Votación no encontrada.' });
+            }
         } else {
-            await pool.query(`
+            const upd = await pool.query(`
                 UPDATE votaciones
                 SET estado = 'Abierta', fecha_apertura = $1, fecha_cierre = NULL, resultado_final = NULL, mensaje_veredicto = NULL
                 WHERE id_votacion = $2
+                RETURNING id_votacion
             `, [new Date().toISOString(), idVot]);
+            if (upd.rows.length === 0) {
+                return res.status(404).json({ error: 'Votación no encontrada.' });
+            }
             emitirEventoTiempoReal('votaciones');
             emitirEventoTiempoReal('acta');
         }
@@ -2642,7 +2741,9 @@ app.post('/api/votaciones/:id/repetir', verificarAdmin, async (req, res) => {
         if (!idVot) {
             return res.status(400).json({ error: 'ID de votación no válido.' });
         }
-        const duracion = parseInt(req.body?.duracion_seg || req.body?.duracion_segundos, 10) || 120;
+        const duracionRaw = parseInt(req.body?.duracion_seg || req.body?.duracion_segundos, 10);
+        const duracion = Number.isFinite(duracionRaw) && duracionRaw > 0 ? duracionRaw : 120;
+
         await pool.query('DELETE FROM votos WHERE id_votacion = $1', [idVot]);
         const updated = await pool.query(`
             UPDATE votaciones
@@ -2657,7 +2758,11 @@ app.post('/api/votaciones/:id/repetir', verificarAdmin, async (req, res) => {
             RETURNING *
         `, [duracion, new Date().toISOString(), idVot]);
 
-        const fila = updated.rows[0] || { id_votacion: idVot, ronda_numero: 2 };
+        if (updated.rows.length === 0) {
+            return res.status(404).json({ error: 'Votación no encontrada.' });
+        }
+
+        const fila = updated.rows[0];
         res.json({ ok: true, ...fila, ronda: fila.ronda_numero || 2 });
         emitirEventoTiempoReal('votaciones');
         emitirEventoTiempoReal('acta');
@@ -2672,7 +2777,10 @@ app.delete('/api/votaciones/:id', verificarAdmin, async (req, res) => {
         if (!idVot) {
             return res.status(400).json({ error: 'ID de votación no válido.' });
         }
-        await pool.query('DELETE FROM votaciones WHERE id_votacion = $1', [idVot]);
+        const del = await pool.query('DELETE FROM votaciones WHERE id_votacion = $1 RETURNING id_votacion', [idVot]);
+        if (del.rows.length === 0) {
+            return res.status(404).json({ error: 'Votación no encontrada.' });
+        }
         res.json({ ok: true });
         emitirEventoTiempoReal('votaciones');
         emitirEventoTiempoReal('acta');
@@ -2687,7 +2795,7 @@ app.delete('/api/votaciones/:id', verificarAdmin, async (req, res) => {
 app.use((err, req, res, next) => {
     if (err && (err.type === 'entity.too.large' || err.status === 413)) {
         return res.status(413).json({
-            error: 'El archivo adjunto supera el tamaño máximo permitido (100 MB). Comprímelo o divídelo antes de radicar.'
+            error: 'El archivo adjunto supera el tamaño máximo permitido (150 MB). Comprímelo o divídelo antes de radicar.'
         });
     }
     if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
@@ -2714,11 +2822,30 @@ app.get('/', (req, res) => {
 });
 
 // =====================================================================
-// INICIAR SERVIDOR
+// INICIAR SERVIDOR Y APAGADO ORDENADO
 // =====================================================================
+let serverInstance = null;
+
 inicializarBaseDatos().then(() => {
-    app.listen(PORT, () => {
+    serverInstance = app.listen(PORT, () => {
         console.log(`🏛️  Servidor del Concejo Municipal de Ibagué corriendo en puerto ${PORT}`);
         console.log(`🔑 Clave Admin: ${CLAVE_ADMIN} | 🔑 Clave Concejal: ${CLAVE_CONCEJAL}`);
     });
 });
+
+async function apagarOrdenadamente(signal) {
+    console.log(`\n🛑 Recibida señal ${signal}, cerrando servidor...`);
+    clientesSSE.forEach((res) => {
+        try { res.end(); } catch (_) {}
+    });
+    clientesSSE.clear();
+
+    if (serverInstance) {
+        await new Promise((resolve) => serverInstance.close(resolve));
+    }
+    await pool.end().catch(() => {});
+    process.exit(0);
+}
+
+process.on('SIGTERM', () => apagarOrdenadamente('SIGTERM'));
+process.on('SIGINT', () => apagarOrdenadamente('SIGINT'));
